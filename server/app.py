@@ -126,6 +126,8 @@ class ServerApp:
         self._stop = threading.Event()
         self._clients: set[ClientConnection] = set()
         self._clients_lock = threading.Lock()
+        self._displays: set[ClientConnection] = set()
+        self._displays_lock = threading.Lock()
         self._registry = PlayerRegistry()
         bank = (
             load_questions(config.questions_path)
@@ -213,6 +215,8 @@ class ServerApp:
         with self._clients_lock:
             connections = list(self._clients)
             self._clients.clear()
+        with self._displays_lock:
+            self._displays.clear()
         for connection in connections:
             connection.close()
 
@@ -318,6 +322,8 @@ class ServerApp:
         message_type = message.get("type")
         if message_type == messages.JOIN:
             self._handle_join(connection, message)
+        elif message_type == messages.DISPLAY_JOIN:
+            self._handle_display_join(connection)
         elif message_type == messages.ANSWER:
             self._handle_answer(connection, message)
         elif message_type == messages.PONG:
@@ -331,12 +337,33 @@ class ServerApp:
                 connection.address,
             )
 
+    def _is_display(self, connection: ClientConnection) -> bool:
+        with self._displays_lock:
+            return connection in self._displays
+
+    def _handle_display_join(self, connection: ClientConnection) -> None:
+        """Register a read-only host display connection without taking a player slot."""
+        if self._registry.player_for(connection) is not None:
+            connection.send(
+                {"type": messages.JOIN_ERROR, "reason": "Already joined as a player"}
+            )
+            return
+        with self._displays_lock:
+            self._displays.add(connection)
+        players = [player.nickname for player in self._registry.snapshot()]
+        connection.send({"type": messages.DISPLAY_OK, "players": players})
+
     def _handle_join(
         self,
         connection: ClientConnection,
         message: dict[str, Any],
     ) -> None:
         """Validate and register a join, then broadcast the lobby roster."""
+        if self._is_display(connection):
+            connection.send(
+                {"type": messages.JOIN_ERROR, "reason": "Already joined as display"}
+            )
+            return
         if self._registry.player_for(connection) is not None:
             connection.send(
                 {"type": messages.JOIN_ERROR, "reason": "Already joined"}
@@ -585,16 +612,24 @@ class ServerApp:
         self._broadcast({"type": messages.LOBBY_UPDATE, "players": players})
 
     def _broadcast(self, message: dict[str, Any]) -> None:
-        """Send one message to every live player (outside registry locks)."""
+        """Send one message to every live player and display (outside locks)."""
         for player in self._registry.snapshot():
             if player.connection.is_closed:
                 continue
             player.connection.send(message)
+        with self._displays_lock:
+            displays = list(self._displays)
+        for display in displays:
+            if display.is_closed:
+                continue
+            display.send(message)
 
     def _on_disconnect(self, connection: ClientConnection) -> None:
         """Remove a closed connection and notify the remaining players."""
         with self._clients_lock:
             self._clients.discard(connection)
+        with self._displays_lock:
+            self._displays.discard(connection)
         player = self._registry.remove(connection)
         if player is None:
             LOGGER.info("Disconnected %s", connection.address)

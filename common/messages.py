@@ -14,10 +14,12 @@ from common.config import MAX_NICKNAME_LEN
 
 # Message type strings -------------------------------------------------------
 JOIN = "join"
+DISPLAY_JOIN = "display_join"
 ANSWER = "answer"
 PONG = "pong"
 
 JOIN_OK = "join_ok"
+DISPLAY_OK = "display_ok"
 JOIN_ERROR = "join_error"
 LOBBY_UPDATE = "lobby_update"
 QUESTION = "question"

@@ -97,6 +97,15 @@ class ClientNetwork:
             )
             self._receiver_thread.start()
 
+    def connect_display(self, host: str, port: int) -> None:
+        """Connect to ``host:port`` as a read-only host display."""
+        self.connect(
+            host,
+            port,
+            "",
+            initial_message={"type": messages.DISPLAY_JOIN},
+        )
+
     def send(self, message: dict[str, Any]) -> None:
         """Queue an outbound message for the sender thread."""
         if not self._stop.is_set():
