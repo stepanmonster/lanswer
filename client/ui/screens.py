@@ -8,11 +8,15 @@ UI rules:
 
 from __future__ import annotations
 
+import math
+import time
 import tkinter as tk
 from collections.abc import Callable
 from tkinter import ttk
 
 from client.network import validate_nickname
+
+COUNTDOWN_INTERVAL_MS = 250
 
 
 class ConnectScreen(ttk.Frame):
@@ -168,3 +172,141 @@ class LobbyScreen(ttk.Frame):
         updated = [name for name in self._players if name != nickname]
         if len(updated) != len(self._players):
             self.set_players(updated)
+
+
+class QuestionScreen(ttk.Frame):
+    """Plain question screen with presentational countdown and one-shot answer lock."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        *,
+        on_answer: Callable[[int, int], None],
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        super().__init__(parent, padding=16)
+        self._on_answer = on_answer
+        self._clock = clock
+        self._question_index = 0
+        self._answered = False
+        self._active = False
+        self._deadline = 0.0
+        self._countdown_after_id: str | None = None
+
+        self.progress_var = tk.StringVar(value="")
+        self.countdown_var = tk.StringVar(value="")
+        self.question_var = tk.StringVar(value="")
+        self.status_var = tk.StringVar(value="")
+        self.choice_buttons: list[ttk.Button] = []
+
+        self.columnconfigure(0, weight=1)
+
+        header = ttk.Frame(self)
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        header.columnconfigure(0, weight=1)
+
+        ttk.Label(header, textvariable=self.progress_var).grid(
+            row=0, column=0, sticky="w"
+        )
+        ttk.Label(header, textvariable=self.countdown_var).grid(
+            row=0, column=1, sticky="e"
+        )
+
+        ttk.Label(
+            self, textvariable=self.question_var, wraplength=420
+        ).grid(row=1, column=0, sticky="w", pady=(0, 12))
+
+        self._choices_frame = ttk.Frame(self)
+        self._choices_frame.grid(row=2, column=0, sticky="ew")
+        self._choices_frame.columnconfigure(0, weight=1)
+
+        ttk.Label(self, textvariable=self.status_var, wraplength=420).grid(
+            row=3, column=0, sticky="w", pady=(12, 0)
+        )
+
+    def set_question(
+        self,
+        *,
+        index: int,
+        total: int,
+        text: str,
+        choices: list[str],
+        time_limit: int | float,
+    ) -> None:
+        """Render a new question, reset choice buttons, and start the countdown."""
+        self.cancel_countdown()
+        self._question_index = index
+        self._answered = False
+        self._active = True
+        self._deadline = self._clock() + max(0.0, float(time_limit))
+
+        self.progress_var.set(f"Question {index + 1} of {total}")
+        self.question_var.set(text)
+        self.status_var.set("")
+
+        for btn in self.choice_buttons:
+            btn.destroy()
+        self.choice_buttons = []
+
+        for choice_idx, choice_text in enumerate(choices):
+            btn = ttk.Button(
+                self._choices_frame,
+                text=choice_text,
+                command=lambda idx=choice_idx: self.select_choice(idx),
+            )
+            btn.grid(row=choice_idx, column=0, sticky="ew", pady=4)
+            self.choice_buttons.append(btn)
+
+        remaining = self._refresh_countdown()
+        if remaining > 0:
+            self._schedule_countdown()
+
+    def select_choice(self, choice_index: int) -> None:
+        """Lock all choices and forward a single answer for the active question."""
+        if not self._active or self._answered:
+            return
+        if not 0 <= choice_index < len(self.choice_buttons):
+            return
+
+        self._answered = True
+        for btn in self.choice_buttons:
+            btn.configure(state="disabled")
+
+        choice_text = str(self.choice_buttons[choice_index].cget("text"))
+        self.status_var.set(
+            f"Answer submitted: {choice_text}. Waiting for results..."
+        )
+        self._on_answer(self._question_index, choice_index)
+
+    def cancel_countdown(self) -> None:
+        """Stop any pending countdown ``after`` callback and deactivate input."""
+        self._active = False
+        if self._countdown_after_id is not None:
+            try:
+                self.after_cancel(self._countdown_after_id)
+            except tk.TclError:
+                pass
+            self._countdown_after_id = None
+
+    def _remaining_seconds(self) -> int:
+        return math.ceil(max(0.0, self._deadline - self._clock()))
+
+    def _refresh_countdown(self) -> int:
+        remaining = self._remaining_seconds()
+        self.countdown_var.set(f"Time left: {remaining}s")
+        return remaining
+
+    def _schedule_countdown(self) -> None:
+        if self._active:
+            self._countdown_after_id = self.after(
+                COUNTDOWN_INTERVAL_MS,
+                self._countdown_tick,
+            )
+
+    def _countdown_tick(self) -> None:
+        self._countdown_after_id = None
+        if not self._active:
+            return
+        remaining = self._refresh_countdown()
+        if remaining > 0:
+            self._schedule_countdown()

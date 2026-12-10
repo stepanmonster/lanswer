@@ -1,9 +1,10 @@
-"""Tests for the plain Tkinter client shell and Connect screen (Task 3.2)."""
+"""Tests for plain Tkinter client screens and QuizClientApp."""
 
 from __future__ import annotations
 
 import gc
 import queue
+import time
 import tkinter as tk
 import unittest
 
@@ -41,16 +42,22 @@ class FakeNetwork:
 class _TkAppTestCase(unittest.TestCase):
     """Base test case that initializes and cleanly collects Tk state."""
 
+    def make_clock(self) -> object | None:
+        return None
+
     def setUp(self) -> None:
         self.root = tk.Tk()
         self.root.withdraw()
         self.network = FakeNetwork()
-        self.app = QuizClientApp(
-            self.root,
-            network=self.network,
-            host=DEFAULT_CLIENT_HOST,
-            port=DEFAULT_PORT,
-        )
+        clock = self.make_clock()
+        kwargs: dict[str, object] = {
+            "network": self.network,
+            "host": DEFAULT_CLIENT_HOST,
+            "port": DEFAULT_PORT,
+        }
+        if clock is not None:
+            kwargs["clock"] = clock
+        self.app = QuizClientApp(self.root, **kwargs)  # type: ignore[arg-type]
         self.addCleanup(self._cleanup)
 
     def _cleanup(self) -> None:
@@ -195,3 +202,159 @@ class LobbyScreenTests(_TkAppTestCase):
             "Server closed the connection",
         )
         self.assertEqual(str(self.app.connect_screen.connect_button["state"]), "normal")
+
+
+class _FakeClock:
+    def __init__(self, initial: float = 100.0) -> None:
+        self.now = initial
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class QuestionScreenTests(_TkAppTestCase):
+    def make_clock(self) -> _FakeClock:
+        self.clock = _FakeClock(100.0)
+        return self.clock
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.app.connect_screen.nickname_var.set("alice")
+        self.app.connect_screen.submit()
+        self.network.events.put(
+            {"type": "join_ok", "nickname": "alice", "player_count": 2}
+        )
+        self.app.process_events()
+
+    def test_question_renders_text_choices_and_switches_screen(self) -> None:
+        self.network.events.put(
+            {
+                "type": "question",
+                "index": 0,
+                "total": 3,
+                "text": "Which protocol does LANswer use?",
+                "choices": ["UDP", "TCP", "ICMP", "HTTP"],
+                "time_limit": 15,
+            }
+        )
+        self.app.process_events()
+
+        screen = self.app.question_screen
+        self.assertIs(self.app.current_screen, screen)
+        self.assertIn("Question 1 of 3", screen.progress_var.get())
+        self.assertEqual(screen.question_var.get(), "Which protocol does LANswer use?")
+        self.assertEqual(
+            [str(btn.cget("text")) for btn in screen.choice_buttons],
+            ["UDP", "TCP", "ICMP", "HTTP"],
+        )
+        self.assertTrue(
+            all(str(btn["state"]) == "normal" for btn in screen.choice_buttons)
+        )
+        self.assertIn("15s", screen.countdown_var.get())
+
+    def test_countdown_updates_via_after_250ms(self) -> None:
+        self.network.events.put(
+            {
+                "type": "question",
+                "index": 0,
+                "total": 2,
+                "text": "Ping?",
+                "choices": ["Yes", "No"],
+                "time_limit": 10,
+            }
+        )
+        self.app.process_events()
+
+        screen = self.app.question_screen
+        self.assertIsNotNone(screen._countdown_after_id)
+        self.assertIn("10s", screen.countdown_var.get())
+
+        self.clock.now = 104.0
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            self.root.update()
+            if "6s" in screen.countdown_var.get():
+                break
+            time.sleep(0.02)
+
+        self.assertIn("6s", screen.countdown_var.get())
+
+    def test_clicking_choice_locks_all_buttons_and_sends_single_answer(self) -> None:
+        self.network.events.put(
+            {
+                "type": "question",
+                "index": 1,
+                "total": 5,
+                "text": "Pick one",
+                "choices": ["A", "B", "C"],
+                "time_limit": 12,
+            }
+        )
+        self.app.process_events()
+
+        screen = self.app.question_screen
+        screen.choice_buttons[2].invoke()
+        # Simulate accidental double-click or second programmatic trigger.
+        screen.select_choice(2)
+        screen.select_choice(0)
+
+        self.assertEqual(self.network.answer_calls, [(1, 2)])
+        self.assertTrue(
+            all(str(btn["state"]) == "disabled" for btn in screen.choice_buttons)
+        )
+
+    def test_next_question_resets_buttons_and_countdown(self) -> None:
+        self.network.events.put(
+            {
+                "type": "question",
+                "index": 0,
+                "total": 2,
+                "text": "First",
+                "choices": ["One", "Two"],
+                "time_limit": 10,
+            }
+        )
+        self.app.process_events()
+        screen = self.app.question_screen
+        screen.choice_buttons[0].invoke()
+        self.assertEqual(self.network.answer_calls, [(0, 0)])
+
+        self.clock.now = 120.0
+        self.network.events.put(
+            {
+                "type": "question",
+                "index": 1,
+                "total": 2,
+                "text": "Second",
+                "choices": ["Red", "Green", "Blue", "Yellow"],
+                "time_limit": 20,
+            }
+        )
+        self.app.process_events()
+
+        self.assertEqual(len(screen.choice_buttons), 4)
+        self.assertTrue(
+            all(str(btn["state"]) == "normal" for btn in screen.choice_buttons)
+        )
+        self.assertIn("20s", screen.countdown_var.get())
+        self.assertEqual(screen.status_var.get(), "")
+
+        screen.choice_buttons[3].invoke()
+        self.assertEqual(self.network.answer_calls, [(0, 0), (1, 3)])
+
+    def test_on_close_cancels_active_countdown_timer(self) -> None:
+        self.network.events.put(
+            {
+                "type": "question",
+                "index": 0,
+                "total": 2,
+                "text": "Closing soon",
+                "choices": ["True", "False"],
+                "time_limit": 15,
+            }
+        )
+        self.app.process_events()
+        self.assertIsNotNone(self.app.question_screen._countdown_after_id)
+
+        self.app.on_close()
+        self.assertIsNone(self.app.question_screen._countdown_after_id)

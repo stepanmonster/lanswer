@@ -7,13 +7,14 @@ mutates Tk widgets.
 
 from __future__ import annotations
 
+import time
 import tkinter as tk
 from collections.abc import Callable
 from tkinter import ttk
 from typing import Any
 
 from client.network import ClientNetwork, DISCONNECTED
-from client.ui.screens import ConnectScreen, LobbyScreen
+from client.ui.screens import ConnectScreen, LobbyScreen, QuestionScreen
 from common.config import DEFAULT_CLIENT_HOST, DEFAULT_PORT
 
 POLL_INTERVAL_MS = 50
@@ -30,6 +31,7 @@ class QuizClientApp:
         host: str = DEFAULT_CLIENT_HOST,
         port: int = DEFAULT_PORT,
         poll_interval_ms: int = POLL_INTERVAL_MS,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._root = root
         self._network = network if network is not None else ClientNetwork()
@@ -54,6 +56,11 @@ class QuizClientApp:
             on_connect=self._handle_connect,
         )
         self.lobby_screen = LobbyScreen(self._container)
+        self.question_screen = QuestionScreen(
+            self._container,
+            on_answer=self._handle_answer,
+            clock=clock,
+        )
         self.current_screen: ttk.Frame = self.connect_screen
         self.show_screen(self.connect_screen)
 
@@ -62,6 +69,7 @@ class QuizClientApp:
             "join_error": self._on_join_error,
             "lobby_update": self._on_lobby_update,
             "player_left": self._on_player_left,
+            "question": self._on_question,
             DISCONNECTED: self._on_disconnected,
         }
 
@@ -93,6 +101,7 @@ class QuizClientApp:
             except tk.TclError:
                 pass
             self._poll_after_id = None
+        self.question_screen.cancel_countdown()
         self._network.close()
         try:
             self._root.destroy()
@@ -115,14 +124,19 @@ class QuizClientApp:
     def _handle_connect(self, host: str, port: int, nickname: str) -> None:
         self._network.connect(host, port, nickname)
 
+    def _handle_answer(self, question_index: int, choice: int) -> None:
+        self._network.send_answer(question_index, choice)
+
     def _on_join_ok(self, event: dict[str, Any]) -> None:
         nickname = str(event.get("nickname", ""))
+        self.question_screen.cancel_countdown()
         self.connect_screen.set_pending(False)
         self.lobby_screen.set_joined(nickname)
         self.show_screen(self.lobby_screen)
 
     def _on_join_error(self, event: dict[str, Any]) -> None:
         reason = str(event.get("reason", "Could not join the game."))
+        self.question_screen.cancel_countdown()
         self.connect_screen.show_error(reason)
         self.show_screen(self.connect_screen)
 
@@ -136,8 +150,25 @@ class QuizClientApp:
         reason = str(event.get("reason", "disconnected"))
         self.lobby_screen.on_player_left(nickname, reason)
 
+    def _on_question(self, event: dict[str, Any]) -> None:
+        raw_choices = event.get("choices", [])
+        choices = (
+            [str(item) for item in raw_choices]
+            if isinstance(raw_choices, list)
+            else []
+        )
+        self.question_screen.set_question(
+            index=int(event.get("index", 0)),
+            total=int(event.get("total", 0)),
+            text=str(event.get("text", "")),
+            choices=choices,
+            time_limit=float(event.get("time_limit", 0)),
+        )
+        self.show_screen(self.question_screen)
+
     def _on_disconnected(self, event: dict[str, Any]) -> None:
         reason = str(event.get("reason", "Disconnected from server."))
+        self.question_screen.cancel_countdown()
         self.connect_screen.show_error(reason)
         self.show_screen(self.connect_screen)
 
