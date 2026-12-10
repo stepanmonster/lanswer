@@ -23,6 +23,8 @@ LOGGER = logging.getLogger(__name__)
 
 DISCONNECTED = "disconnected"
 
+validate_nickname = messages.nickname_error
+
 RECV_CHUNK_BYTES = 4096
 MAX_RECV_POLL_SECONDS = 0.5
 THREAD_JOIN_SECONDS = 2.0

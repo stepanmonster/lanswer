@@ -3,8 +3,7 @@
 Run with:
     python client.py [--host HOST] [--port PORT]
 
-This scaffold reserves the process entry point and default server address.
-The plain Tkinter client is implemented in Phase 3.
+Parses optional default server flags and launches the Tkinter client UI.
 """
 
 from __future__ import annotations
@@ -12,6 +11,7 @@ from __future__ import annotations
 import argparse
 import logging
 
+from client.ui.app import run_client
 from common.config import DEFAULT_CLIENT_HOST, DEFAULT_PORT
 
 LOGGER = logging.getLogger(__name__)
@@ -49,16 +49,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Parse arguments for the future GUI; Phase 3 adds the Tk application."""
+    """Parse arguments and launch the Tkinter quiz client."""
     args = build_parser().parse_args(argv)
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)-8s %(name)s: %(message)s",
     )
-
-    LOGGER.info("LANswer client scaffold; the Tkinter interface arrives in Phase 3.")
-    LOGGER.info("Default server: %s:%s", args.host, args.port)
-    return 0
+    return run_client(host=args.host, port=args.port)
 
 
 if __name__ == "__main__":
