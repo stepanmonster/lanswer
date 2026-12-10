@@ -114,6 +114,19 @@ class ServerAppTests(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         self.assertIn("Server stopped.", output.getvalue())
 
+    def test_start_game_requires_minimum_players(self) -> None:
+        app = ServerApp(
+            ServerConfig(host="127.0.0.1", port=0, min_players=2)
+        )
+        output = io.StringIO()
+
+        with contextlib.redirect_stdout(output):
+            started = app.start_game()
+
+        self.assertFalse(started)
+        self.assertIn("Need at least 2 player(s)", output.getvalue())
+        self.assertIn("phase: LOBBY", app.status_text())
+
     @staticmethod
     def _wait_for_clients(app: ServerApp, expected: int) -> None:
         deadline = time.monotonic() + 2.0

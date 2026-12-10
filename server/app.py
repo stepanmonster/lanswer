@@ -5,8 +5,8 @@ thread runs the host console, so ``input()`` stays simple and Ctrl+C triggers
 the same clean shutdown path as ``quit``.
 
 Accepted sockets are wrapped in ``ClientConnection`` so each has a reader
-thread and serialized sends. ``join`` is handled here; ``answer`` and ``pong``
-arrive in later tasks.
+thread and serialized sends. The host console starts one game thread at a
+time; the game thread broadcasts questions and collects answers.
 """
 
 from __future__ import annotations
@@ -23,7 +23,10 @@ from typing import Any
 from common import messages
 from common.config import ServerConfig
 from server.connection import ClientConnection
+from server.game import GamePhase, GameSession, GameStateError
+from server.questions import Question, load_questions
 from server.registry import PlayerRegistry
+from server.scoring import calculate_points
 
 LOGGER = logging.getLogger(__name__)
 
@@ -33,10 +36,9 @@ SHUTDOWN_JOIN_SECONDS = 2.0
 HELP_TEXT = """\
 Commands:
   help    show this help
+  start   start a game when enough players have joined
   status  show server address and connection count
   quit    stop the server"""
-
-PHASE_LOBBY = "LOBBY"
 
 
 class ServerStartError(Exception):
@@ -113,6 +115,7 @@ class ServerApp:
         config: ServerConfig,
         *,
         input_func: Callable[[str], str] = input,
+        questions: list[Question] | None = None,
     ) -> None:
         self.config = config
         self._input = input_func
@@ -124,8 +127,15 @@ class ServerApp:
         self._clients: set[ClientConnection] = set()
         self._clients_lock = threading.Lock()
         self._registry = PlayerRegistry()
-        # Task 2.1 replaces this with the GameSession phase.
-        self._phase = PHASE_LOBBY
+        bank = (
+            load_questions(config.questions_path)
+            if questions is None
+            else questions
+        )
+        self._game = GameSession(bank)
+        self._game_thread: threading.Thread | None = None
+        self._question_started_at: float | None = None
+        self._question_deadline: float | None = None
         self._started_at = 0.0
 
     @property
@@ -216,14 +226,28 @@ class ServerApp:
         if heartbeat is not None and heartbeat is not threading.current_thread():
             heartbeat.join(timeout=SHUTDOWN_JOIN_SECONDS)
 
+        game = self._game_thread
+        self._game_thread = None
+        if game is not None and game is not threading.current_thread():
+            game.join(timeout=SHUTDOWN_JOIN_SECONDS)
+
     def status_text(self) -> str:
         """One-line summary for the ``status`` console command."""
         host, port = self.address
-        uptime = max(0.0, time.monotonic() - self._started_at)
+        uptime = 0.0
+        if self._started_at:
+            uptime = max(0.0, time.monotonic() - self._started_at)
+        progress = ""
+        if self._game.phase in (GamePhase.QUESTION, GamePhase.REVEAL):
+            progress = (
+                f" | question: {self._game.question_index + 1}"
+                f"/{self._game.question_count}"
+            )
         return (
             f"Listening on {host}:{port} | uptime {uptime:.0f}s | "
             f"clients: {self.client_count} | players: {self._registry.count} | "
-            f"phase: {self._phase} | min players: {self.config.min_players}"
+            f"phase: {self._game.phase.value}{progress} | "
+            f"min players: {self.config.min_players}"
         )
 
     def _accept_loop(self) -> None:
@@ -294,6 +318,8 @@ class ServerApp:
         message_type = message.get("type")
         if message_type == messages.JOIN:
             self._handle_join(connection, message)
+        elif message_type == messages.ANSWER:
+            self._handle_answer(connection, message)
         elif message_type == messages.PONG:
             # The reader already marks every inbound chunk; handling pong
             # explicitly keeps the liveness path obvious and avoids debug noise.
@@ -317,12 +343,18 @@ class ServerApp:
             )
             return
 
-        if self._phase != PHASE_LOBBY:
+        if self._game.phase is not GamePhase.LOBBY:
             connection.send(
                 {
                     "type": messages.JOIN_ERROR,
                     "reason": "Game already in progress",
                 }
+            )
+            return
+
+        if self._registry.count >= self.config.max_players:
+            connection.send(
+                {"type": messages.JOIN_ERROR, "reason": "Lobby is full"}
             )
             return
 
@@ -353,6 +385,194 @@ class ServerApp:
         if not joined:
             return
         self._broadcast_lobby_update()
+
+    def _handle_answer(
+        self,
+        connection: ClientConnection,
+        message: dict[str, Any],
+    ) -> None:
+        """Validate and record an answer for the current question."""
+        player = self._registry.player_for(connection)
+        if player is None or self._game.phase is not GamePhase.QUESTION:
+            return
+
+        question = self._game.current_question
+        if question is None:
+            return
+
+        try:
+            choice = messages.parse_answer(
+                message,
+                expected_index=self._game.question_index,
+                choice_count=len(question.choices),
+            )
+        except messages.MessageError as exc:
+            LOGGER.debug("Ignored answer from %s: %s", player.nickname, exc)
+            return
+
+        started = self._question_started_at
+        deadline = self._question_deadline
+        if started is None or deadline is None:
+            return
+        now = time.monotonic()
+        if now > deadline:
+            return
+
+        if not self._game.record_answer(player.nickname, choice, now - started):
+            LOGGER.debug("Ignored duplicate/late answer from %s", player.nickname)
+
+    def start_game(self) -> bool:
+        """Start one game from the lobby; print why if it cannot start."""
+        if self._game_thread is not None and self._game_thread.is_alive():
+            print("A game is already running.")
+            return False
+        if self._game.phase is not GamePhase.LOBBY:
+            print("The game is not in the lobby.")
+            return False
+
+        players = [player.nickname for player in self._registry.snapshot()]
+        if len(players) < self.config.min_players:
+            print(
+                f"Need at least {self.config.min_players} player(s); "
+                f"{len(players)} connected."
+            )
+            return False
+
+        try:
+            self._game.start_game(players)
+        except GameStateError as exc:
+            print(f"Cannot start game: {exc}")
+            return False
+
+        self._game_thread = threading.Thread(
+            target=self._game_loop,
+            args=(players,),
+            name="lanswer-game",
+            daemon=True,
+        )
+        self._game_thread.start()
+        return True
+
+    def _game_loop(self, players: list[str]) -> None:
+        """Play one full game, then return the session to the lobby."""
+        try:
+            print(f"Game started with {len(players)} player(s).")
+
+            while not self._stop.is_set():
+                question = self._game.current_question
+                if question is None:
+                    break
+                self._run_question(question)
+                if self._stop.is_set():
+                    break
+                if not self._game.next_question():
+                    break
+                if self._stop.wait(self.config.intermission_seconds):
+                    break
+
+            if not self._stop.is_set():
+                self._finish_game()
+        except GameStateError as exc:
+            LOGGER.warning("Game state error: %s", exc)
+        except Exception:
+            LOGGER.exception("Game loop failed")
+        finally:
+            if self._game.phase is not GamePhase.LOBBY:
+                self._game.return_to_lobby()
+                if not self._stop.is_set():
+                    self._broadcast_lobby_update()
+
+    def _run_question(self, question: Question) -> None:
+        """Broadcast one question and wait for answers or the deadline."""
+        index = self._game.question_index
+        started = time.monotonic()
+        self._question_started_at = started
+        self._question_deadline = started + question.time_limit
+
+        self._broadcast(
+            {
+                "type": messages.QUESTION,
+                "index": index,
+                "total": self._game.question_count,
+                "text": question.text,
+                "choices": list(question.choices),
+                "time_limit": question.time_limit,
+            }
+        )
+        print(
+            f"Question {index + 1}/{self._game.question_count} sent; "
+            f"{question.time_limit}s limit."
+        )
+
+        complete = self._game.wait_for_answers(
+            self._question_deadline,
+            stop_event=self._stop,
+        )
+        self._question_started_at = None
+        self._question_deadline = None
+        if self._stop.is_set():
+            return
+
+        print("All players answered." if complete else "Time is up.")
+        self._game.reveal()
+        self._broadcast_results(question, index)
+
+    def _broadcast_results(self, question: Question, index: int) -> None:
+        """Send per-player results, then the updated leaderboard."""
+        snapshot = self._game.snapshot()
+        for player in self._registry.snapshot():
+            answer = snapshot.answers.get(player.nickname)
+            correct = answer is not None and answer.choice == question.correct
+            points = (
+                calculate_points(answer.elapsed, question.time_limit, correct)
+                if answer is not None
+                else 0
+            )
+            total = snapshot.scores.get(player.nickname, 0) + points
+            self._game.add_score(player.nickname, points)
+            player.connection.send(
+                {
+                    "type": messages.RESULT,
+                    "question_index": index,
+                    "correct": correct,
+                    "points": points,
+                    "total_score": total,
+                }
+            )
+
+        self._broadcast(
+            {
+                "type": messages.LEADERBOARD,
+                "question_index": index,
+                "correct_choice": question.correct,
+                "standings": [
+                    {"nickname": nickname, "score": score}
+                    for nickname, score in self._game.standings()
+                ],
+            }
+        )
+
+    def _finish_game(self) -> None:
+        """Send final standings, clear the game, and return to the lobby."""
+        self._broadcast(
+            {
+                "type": messages.GAME_OVER,
+                "standings": [
+                    {
+                        "nickname": nickname,
+                        "score": score,
+                        "rank": rank,
+                    }
+                    for rank, (nickname, score) in enumerate(
+                        self._game.standings(),
+                        start=1,
+                    )
+                ],
+            }
+        )
+        self._game.return_to_lobby()
+        self._broadcast_lobby_update()
+        print("Game over. Back to lobby.")
 
     def _broadcast_lobby_update(self) -> None:
         """Send the current lobby roster to every joined player."""
@@ -386,7 +606,7 @@ class ServerApp:
                 "reason": "disconnected",
             }
         )
-        if self._phase == PHASE_LOBBY:
+        if self._game.phase is GamePhase.LOBBY:
             self._broadcast_lobby_update()
 
     def _console_loop(self) -> None:
@@ -405,6 +625,8 @@ class ServerApp:
                 return
             if command == "help":
                 print(HELP_TEXT)
+            elif command == "start":
+                self.start_game()
             elif command == "status":
                 print(self.status_text())
             else:
