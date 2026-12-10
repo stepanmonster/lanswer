@@ -5,8 +5,9 @@ Run with:
                      [--questions PATH] [--verbose]
 
 This entry point owns argument parsing, configuration validation, and logging
-setup. ``server.app.ServerApp`` provides the listener, host console, and clean
-shutdown; game logic lands in later phases.
+setup. ``server.app.ServerApp`` provides the listener, host console, clean
+shutdown, and game-loop orchestration; game rules live in ``server.game`` and
+``server.questions``.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from common.config import (
     ServerConfig,
 )
 from server.app import ServerApp
+from server.questions import QuestionBankError
 
 
 def _port(value: str) -> int:
@@ -110,7 +112,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Configuration error: {error}", file=sys.stderr)
         return 2
 
-    return ServerApp(config).run()
+    try:
+        app = ServerApp(config)
+    except QuestionBankError as exc:
+        print(f"Question bank error: {exc}", file=sys.stderr)
+        return 2
+    return app.run()
 
 
 if __name__ == "__main__":
