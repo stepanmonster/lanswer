@@ -47,6 +47,10 @@ class ProtocolError(Exception):
         self.decoded_messages = decoded_messages or []
 
 
+class OversizedFrameError(ProtocolError):
+    """Raised when a frame or partial buffer exceeds ``max_line_bytes``."""
+
+
 def encode_message(message: dict[str, Any]) -> bytes:
     """Serialize one message as a UTF-8 JSON line ending with ``b"\\n"``.
 
@@ -127,12 +131,16 @@ class LineFramer:
                 if not raw_line.strip():
                     continue
                 messages.append(self._decode_line(raw_line))
+        except OversizedFrameError as exc:
+            raise OversizedFrameError(
+                str(exc), decoded_messages=messages
+            ) from exc
         except ProtocolError as exc:
             raise ProtocolError(str(exc), decoded_messages=messages) from exc
 
         if len(self._buffer) > self._max_line_bytes:
             self._buffer.clear()
-            raise ProtocolError(
+            raise OversizedFrameError(
                 f"frame exceeds {self._max_line_bytes} bytes without a newline",
                 decoded_messages=messages,
             )
@@ -147,7 +155,7 @@ class LineFramer:
         continue.
         """
         if len(raw_line) > self._max_line_bytes:
-            raise ProtocolError(
+            raise OversizedFrameError(
                 f"frame exceeds {self._max_line_bytes} bytes"
             )
         try:

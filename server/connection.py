@@ -19,7 +19,12 @@ from collections.abc import Callable
 from typing import Any
 
 from common.config import SEND_TIMEOUT
-from common.protocol import LineFramer, ProtocolError, send_message
+from common.protocol import (
+    LineFramer,
+    OversizedFrameError,
+    ProtocolError,
+    send_message,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -135,8 +140,15 @@ class ClientConnection:
                     break
 
                 self.mark_alive()
+                close_after_dispatch = False
                 try:
                     messages = self._framer.feed(chunk)
+                except OversizedFrameError as exc:
+                    LOGGER.warning(
+                        "Oversized frame from %s: %s", self.address, exc
+                    )
+                    messages = exc.decoded_messages
+                    close_after_dispatch = True
                 except ProtocolError as exc:
                     LOGGER.warning("Malformed frame from %s: %s", self.address, exc)
                     messages = exc.decoded_messages
@@ -150,5 +162,7 @@ class ClientConnection:
                         LOGGER.exception(
                             "Message handler failed for %s", self.address
                         )
+                if close_after_dispatch:
+                    break
         finally:
             self.close()
