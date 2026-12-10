@@ -97,6 +97,8 @@ class QuizClientApp:
 
     def process_events(self) -> None:
         """Drain pending network events and dispatch each on the UI thread."""
+        if self.closed:
+            return
         for event in self._network.poll_events():
             event_type = event.get("type")
             if isinstance(event_type, str):

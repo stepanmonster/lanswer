@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import gc
 import queue
+import socket
 import time
 import tkinter as tk
 import unittest
 
+from client.network import ClientNetwork
 from client.ui.app import QuizClientApp
 from common.config import DEFAULT_CLIENT_HOST, DEFAULT_PORT
 
@@ -463,3 +465,80 @@ class ResultAndGameOverScreenTests(_TkAppTestCase):
             ["alice", "bob"],
         )
         self.assertEqual(self.network.answer_calls, [])
+
+
+class ThreadBridgeAndErrorStateTests(_TkAppTestCase):
+    def test_disconnect_from_game_screens_returns_to_connect_and_cancels_timer(self) -> None:
+        self.app.connect_screen.nickname_var.set("alice")
+        self.app.connect_screen.submit()
+        self.network.events.put({"type": "join_ok", "nickname": "alice", "player_count": 1})
+        self.network.events.put(
+            {
+                "type": "question",
+                "index": 0,
+                "total": 1,
+                "text": "Q1",
+                "choices": ["A", "B"],
+                "time_limit": 15,
+            }
+        )
+        self.app.process_events()
+        self.assertIsNotNone(self.app.question_screen._countdown_after_id)
+
+        self.network.events.put({"type": "disconnected", "reason": "Connection lost"})
+        self.app.process_events()
+
+        self.assertIsNone(self.app.question_screen._countdown_after_id)
+        self.assertIs(self.app.current_screen, self.app.connect_screen)
+        self.assertEqual(self.app.connect_screen.status_var.get(), "Connection lost")
+        self.assertEqual(str(self.app.connect_screen.connect_button["state"]), "normal")
+
+        # Also verify disconnect from result and game_over screens.
+        for screen in (self.app.result_screen, self.app.game_over_screen):
+            self.app.show_screen(screen)
+            self.network.events.put({"type": "disconnected", "reason": "Server stopped"})
+            self.app.process_events()
+            self.assertIs(self.app.current_screen, self.app.connect_screen)
+            self.assertEqual(self.app.connect_screen.status_var.get(), "Server stopped")
+
+    def test_real_network_server_close_and_exit_join_threads(self) -> None:
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        host, port = listener.getsockname()
+        self.addCleanup(listener.close)
+
+        root = tk.Tk()
+        root.withdraw()
+        network = ClientNetwork()
+        app = QuizClientApp(root, network=network, host=host, port=port)
+        try:
+            app.connect_screen.nickname_var.set("alice")
+            app.connect_screen.submit()
+            conn, _ = listener.accept()
+            conn.close()
+
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                app.process_events()
+                if (
+                    app.current_screen is app.connect_screen
+                    and "closed" in app.connect_screen.status_var.get().lower()
+                ):
+                    break
+                time.sleep(0.02)
+
+            self.assertIn("closed", app.connect_screen.status_var.get().lower())
+            self.assertEqual(str(app.connect_screen.connect_button["state"]), "normal")
+
+            app.on_close()
+            if network._receiver_thread is not None:
+                self.assertFalse(network._receiver_thread.is_alive())
+            if network._sender_thread is not None:
+                self.assertFalse(network._sender_thread.is_alive())
+        finally:
+            if not app.closed:
+                app.on_close()
+            app = None  # type: ignore[assignment]
+            root = None  # type: ignore[assignment]
+            gc.collect()
