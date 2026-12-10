@@ -14,7 +14,13 @@ from tkinter import ttk
 from typing import Any
 
 from client.network import ClientNetwork, DISCONNECTED
-from client.ui.screens import ConnectScreen, LobbyScreen, QuestionScreen
+from client.ui.screens import (
+    ConnectScreen,
+    GameOverScreen,
+    LobbyScreen,
+    QuestionScreen,
+    ResultScreen,
+)
 from common.config import DEFAULT_CLIENT_HOST, DEFAULT_PORT
 
 POLL_INTERVAL_MS = 50
@@ -61,6 +67,11 @@ class QuizClientApp:
             on_answer=self._handle_answer,
             clock=clock,
         )
+        self.result_screen = ResultScreen(self._container)
+        self.game_over_screen = GameOverScreen(
+            self._container,
+            on_back_to_lobby=self._handle_back_to_lobby,
+        )
         self.current_screen: ttk.Frame = self.connect_screen
         self.show_screen(self.connect_screen)
 
@@ -70,6 +81,9 @@ class QuizClientApp:
             "lobby_update": self._on_lobby_update,
             "player_left": self._on_player_left,
             "question": self._on_question,
+            "result": self._on_result,
+            "leaderboard": self._on_leaderboard,
+            "game_over": self._on_game_over,
             DISCONNECTED: self._on_disconnected,
         }
 
@@ -127,6 +141,9 @@ class QuizClientApp:
     def _handle_answer(self, question_index: int, choice: int) -> None:
         self._network.send_answer(question_index, choice)
 
+    def _handle_back_to_lobby(self) -> None:
+        self.show_screen(self.lobby_screen)
+
     def _on_join_ok(self, event: dict[str, Any]) -> None:
         nickname = str(event.get("nickname", ""))
         self.question_screen.cancel_countdown()
@@ -165,6 +182,41 @@ class QuizClientApp:
             time_limit=float(event.get("time_limit", 0)),
         )
         self.show_screen(self.question_screen)
+
+    def _on_result(self, event: dict[str, Any]) -> None:
+        self.question_screen.cancel_countdown()
+        self.result_screen.set_result(
+            correct=bool(event.get("correct", False)),
+            points=int(event.get("points", 0)),
+            total_score=int(event.get("total_score", 0)),
+        )
+        self.show_screen(self.result_screen)
+
+    def _on_leaderboard(self, event: dict[str, Any]) -> None:
+        self.question_screen.cancel_countdown()
+        raw_standings = event.get("standings", [])
+        standings = (
+            [row for row in raw_standings if isinstance(row, dict)]
+            if isinstance(raw_standings, list)
+            else []
+        )
+        self.result_screen.set_leaderboard(
+            correct_choice=int(event.get("correct_choice", -1)),
+            choices=self.question_screen.choices,
+            standings=standings,
+        )
+        self.show_screen(self.result_screen)
+
+    def _on_game_over(self, event: dict[str, Any]) -> None:
+        self.question_screen.cancel_countdown()
+        raw_standings = event.get("standings", [])
+        standings = (
+            [row for row in raw_standings if isinstance(row, dict)]
+            if isinstance(raw_standings, list)
+            else []
+        )
+        self.game_over_screen.set_standings(standings)
+        self.show_screen(self.game_over_screen)
 
     def _on_disconnected(self, event: dict[str, Any]) -> None:
         reason = str(event.get("reason", "Disconnected from server."))

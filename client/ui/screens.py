@@ -13,6 +13,7 @@ import time
 import tkinter as tk
 from collections.abc import Callable
 from tkinter import ttk
+from typing import Any
 
 from client.network import validate_nickname
 
@@ -192,6 +193,7 @@ class QuestionScreen(ttk.Frame):
         self._active = False
         self._deadline = 0.0
         self._countdown_after_id: str | None = None
+        self.choices: list[str] = []
 
         self.progress_var = tk.StringVar(value="")
         self.countdown_var = tk.StringVar(value="")
@@ -239,6 +241,7 @@ class QuestionScreen(ttk.Frame):
         self._answered = False
         self._active = True
         self._deadline = self._clock() + max(0.0, float(time_limit))
+        self.choices = list(choices)
 
         self.progress_var.set(f"Question {index + 1} of {total}")
         self.question_var.set(text)
@@ -310,3 +313,99 @@ class QuestionScreen(ttk.Frame):
         remaining = self._refresh_countdown()
         if remaining > 0:
             self._schedule_countdown()
+
+
+def _render_standings(
+    listbox: tk.Listbox,
+    standings: list[dict[str, Any]],
+) -> None:
+    """Sort standings by score descending, nickname ascending, and populate ``listbox``."""
+    ordered = sorted(
+        standings,
+        key=lambda row: (-int(row.get("score", 0)), str(row.get("nickname", ""))),
+    )
+    listbox.delete(0, tk.END)
+    for idx, row in enumerate(ordered, start=1):
+        rank = int(row.get("rank", idx))
+        nickname = str(row.get("nickname", ""))
+        score = int(row.get("score", 0))
+        listbox.insert(tk.END, f"#{rank} {nickname} — {score}")
+
+
+class ResultScreen(ttk.Frame):
+    """Plain round result and leaderboard screen."""
+
+    def __init__(self, parent: tk.Misc) -> None:
+        super().__init__(parent, padding=16)
+        self.outcome_var = tk.StringVar(value="")
+        self.correct_choice_var = tk.StringVar(value="")
+
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(3, weight=1)
+
+        ttk.Label(self, textvariable=self.outcome_var, wraplength=420).grid(
+            row=0, column=0, sticky="w", pady=(0, 8)
+        )
+        ttk.Label(self, textvariable=self.correct_choice_var, wraplength=420).grid(
+            row=1, column=0, sticky="w", pady=(0, 8)
+        )
+        ttk.Label(self, text="Leaderboard:").grid(
+            row=2, column=0, sticky="w", pady=(0, 4)
+        )
+
+        self.standings_listbox = tk.Listbox(self, height=8, exportselection=False)
+        self.standings_listbox.grid(row=3, column=0, sticky="nsew")
+
+    def set_result(self, *, correct: bool, points: int, total_score: int) -> None:
+        """Display the player's own round result and clear stale leaderboard state."""
+        status = "Correct!" if correct else "Incorrect"
+        self.outcome_var.set(
+            f"{status} (+{points} pts, Total: {total_score})"
+        )
+        self.correct_choice_var.set("")
+        self.standings_listbox.delete(0, tk.END)
+
+    def set_leaderboard(
+        self,
+        *,
+        correct_choice: int,
+        choices: list[str],
+        standings: list[dict[str, Any]],
+    ) -> None:
+        """Display the correct answer textually and render sorted standings."""
+        if 0 <= correct_choice < len(choices):
+            choice_text = choices[correct_choice]
+        else:
+            choice_text = f"Choice {correct_choice + 1}"
+        self.correct_choice_var.set(f"Correct answer: {choice_text} [correct]")
+        _render_standings(self.standings_listbox, standings)
+
+
+class GameOverScreen(ttk.Frame):
+    """Plain final standings screen with a local Back to lobby button."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        *,
+        on_back_to_lobby: Callable[[], None],
+    ) -> None:
+        super().__init__(parent, padding=16)
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(1, weight=1)
+
+        ttk.Label(self, text="Game Over — Final Standings").grid(
+            row=0, column=0, sticky="w", pady=(0, 8)
+        )
+
+        self.standings_listbox = tk.Listbox(self, height=10, exportselection=False)
+        self.standings_listbox.grid(row=1, column=0, sticky="nsew", pady=(0, 12))
+
+        self.back_button = ttk.Button(
+            self, text="Back to lobby", command=on_back_to_lobby
+        )
+        self.back_button.grid(row=2, column=0, sticky="ew")
+
+    def set_standings(self, standings: list[dict[str, Any]]) -> None:
+        """Populate final standings sorted by score."""
+        _render_standings(self.standings_listbox, standings)

@@ -358,3 +358,108 @@ class QuestionScreenTests(_TkAppTestCase):
 
         self.app.on_close()
         self.assertIsNone(self.app.question_screen._countdown_after_id)
+
+
+class ResultAndGameOverScreenTests(_TkAppTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.app.connect_screen.nickname_var.set("alice")
+        self.app.connect_screen.submit()
+        self.network.events.put(
+            {"type": "join_ok", "nickname": "alice", "player_count": 2}
+        )
+        self.network.events.put(
+            {
+                "type": "question",
+                "index": 0,
+                "total": 2,
+                "text": "Which protocol?",
+                "choices": ["UDP", "TCP", "ICMP"],
+                "time_limit": 15,
+            }
+        )
+        self.app.process_events()
+
+    def test_result_and_leaderboard_render_score_correct_choice_and_standings(self) -> None:
+        self.network.events.put(
+            {
+                "type": "result",
+                "question_index": 0,
+                "correct": True,
+                "points": 820,
+                "total_score": 820,
+            }
+        )
+        self.network.events.put(
+            {
+                "type": "leaderboard",
+                "question_index": 0,
+                "correct_choice": 1,
+                "standings": [
+                    {"nickname": "bob", "score": 400},
+                    {"nickname": "alice", "score": 820},
+                ],
+            }
+        )
+        self.app.process_events()
+
+        screen = self.app.result_screen
+        self.assertIs(self.app.current_screen, screen)
+        self.assertIsNone(self.app.question_screen._countdown_after_id)
+        self.assertIn("Correct", screen.outcome_var.get())
+        self.assertIn("820", screen.outcome_var.get())
+        self.assertIn("TCP [correct]", screen.correct_choice_var.get())
+        rows = list(screen.standings_listbox.get(0, tk.END))
+        self.assertEqual(len(rows), 2)
+        self.assertIn("alice", rows[0])
+        self.assertIn("820", rows[0])
+        self.assertIn("bob", rows[1])
+
+    def test_incorrect_result_displays_incorrect_and_zero_points(self) -> None:
+        self.network.events.put(
+            {
+                "type": "result",
+                "question_index": 0,
+                "correct": False,
+                "points": 0,
+                "total_score": 500,
+            }
+        )
+        self.app.process_events()
+
+        screen = self.app.result_screen
+        self.assertIs(self.app.current_screen, screen)
+        self.assertIn("Incorrect", screen.outcome_var.get())
+        self.assertIn("0", screen.outcome_var.get())
+        self.assertIn("500", screen.outcome_var.get())
+
+    def test_game_over_and_back_to_lobby_switches_locally(self) -> None:
+        self.network.events.put(
+            {
+                "type": "game_over",
+                "standings": [
+                    {"nickname": "alice", "score": 1640, "rank": 1},
+                    {"nickname": "bob", "score": 550, "rank": 2},
+                ],
+            }
+        )
+        self.network.events.put(
+            {"type": "lobby_update", "players": ["alice", "bob"]}
+        )
+        self.app.process_events()
+
+        screen = self.app.game_over_screen
+        self.assertIs(self.app.current_screen, screen)
+        rows = list(screen.standings_listbox.get(0, tk.END))
+        self.assertEqual(len(rows), 2)
+        self.assertIn("1", rows[0])
+        self.assertIn("alice", rows[0])
+        self.assertIn("1640", rows[0])
+
+        screen.back_button.invoke()
+        self.assertIs(self.app.current_screen, self.app.lobby_screen)
+        self.assertEqual(
+            list(self.app.lobby_screen.player_listbox.get(0, tk.END)),
+            ["alice", "bob"],
+        )
+        self.assertEqual(self.network.answer_calls, [])
