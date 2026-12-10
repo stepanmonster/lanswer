@@ -1,0 +1,255 @@
+"""Server listener, accept loop, and host console.
+
+``ServerApp`` owns the listening socket and a small accept thread. The main
+thread runs the host console, so ``input()`` stays simple and Ctrl+C triggers
+the same clean shutdown path as ``quit``.
+
+Task 1.1 only tracks accepted sockets so ``status`` can report connections and
+shutdown can close them. Task 1.2 replaces that tracking with a
+``ClientConnection`` and a reader thread per client.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import socket
+import sys
+import threading
+import time
+from collections.abc import Callable, Iterable
+
+from common.config import ServerConfig
+
+LOGGER = logging.getLogger(__name__)
+
+ACCEPT_POLL_SECONDS = 0.5
+SHUTDOWN_JOIN_SECONDS = 2.0
+
+HELP_TEXT = """\
+Commands:
+  help    show this help
+  status  show server address and connection count
+  quit    stop the server"""
+
+
+class ServerStartError(Exception):
+    """The listening socket could not be created (port in use, bad host, ...)."""
+
+
+def create_listener(config: ServerConfig) -> socket.socket:
+    """Bind and listen, returning a socket ready for ``accept()``.
+
+    ``config.port == 0`` requests an ephemeral port, which tests use to avoid
+    collisions. The socket has a short timeout so the accept thread wakes up
+    regularly and notices shutdown.
+    """
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            # On Windows SO_REUSEADDR lets a second process bind a live port,
+            # which hides "port already in use" errors. Exclusive is the safe
+            # server-side equivalent.
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind((config.host, config.port))
+        listener.listen(socket.SOMAXCONN)
+        listener.settimeout(ACCEPT_POLL_SECONDS)
+        return listener
+    except OSError as exc:
+        listener.close()
+        raise ServerStartError(
+            f"could not listen on {config.host}:{config.port}: {exc}. "
+            "Is another server already running on this port?"
+        ) from exc
+
+
+def lan_ipv4_addresses() -> list[str]:
+    """Return non-loopback IPv4 addresses for this machine (best effort)."""
+    try:
+        _, _, addresses = socket.gethostbyname_ex(socket.gethostname())
+    except OSError:
+        return []
+    return sorted(
+        {
+            address
+            for address in addresses
+            if not address.startswith("127.") and address != "0.0.0.0"
+        }
+    )
+
+
+def connection_hints(bind_host: str) -> list[str]:
+    """Return addresses players can type into the client."""
+    if bind_host not in {"0.0.0.0", "::", ""}:
+        return [bind_host]
+    hints = ["127.0.0.1", *lan_ipv4_addresses()]
+    return list(dict.fromkeys(hints))
+
+
+def startup_lines(bind_host: str, port: int, hints: Iterable[str]) -> list[str]:
+    """Build the banner shown once the listener is ready."""
+    lines = [
+        f"LANswer server listening on {bind_host}:{port}",
+        "Players can connect to:",
+    ]
+    lines.extend(f"  {hint}:{port}" for hint in hints)
+    lines.append("Type 'help' for console commands.")
+    return lines
+
+
+class ServerApp:
+    """Owns the listener, accept thread, and console loop."""
+
+    def __init__(
+        self,
+        config: ServerConfig,
+        *,
+        input_func: Callable[[str], str] = input,
+    ) -> None:
+        self.config = config
+        self._input = input_func
+        self._listener: socket.socket | None = None
+        self._bound_address: tuple[str, int] | None = None
+        self._accept_thread: threading.Thread | None = None
+        self._stop = threading.Event()
+        self._clients: set[socket.socket] = set()
+        self._clients_lock = threading.Lock()
+        self._started_at = 0.0
+
+    @property
+    def address(self) -> tuple[str, int]:
+        """Actual bound address (useful when the configured port is 0)."""
+        if self._bound_address is not None:
+            return self._bound_address
+        return (self.config.host, self.config.port)
+
+    @property
+    def client_count(self) -> int:
+        """Number of tracked connections (placeholder until Task 1.2)."""
+        with self._clients_lock:
+            return len(self._clients)
+
+    def start(self) -> None:
+        """Bind, print the banner, and start accepting connections."""
+        listener = create_listener(self.config)
+        self._listener = listener
+        self._bound_address = listener.getsockname()[:2]
+        self._started_at = time.monotonic()
+        self._stop.clear()
+
+        _, port = self.address
+        for line in startup_lines(
+            self.config.host,
+            port,
+            connection_hints(self.config.host),
+        ):
+            print(line)
+
+        self._accept_thread = threading.Thread(
+            target=self._accept_loop,
+            name="lanswer-accept",
+            daemon=True,
+        )
+        self._accept_thread.start()
+
+    def run(self) -> int:
+        """Start the server, run the console, and shut down cleanly."""
+        try:
+            self.start()
+        except ServerStartError as exc:
+            print(f"Server error: {exc}", file=sys.stderr)
+            return 1
+
+        try:
+            self._console_loop()
+        except KeyboardInterrupt:
+            print("\nInterrupted.")
+        finally:
+            self.shutdown()
+            print("Server stopped.")
+        return 0
+
+    def shutdown(self) -> None:
+        """Stop accepting, close every tracked socket, and join the thread."""
+        self._stop.set()
+
+        listener = self._listener
+        self._listener = None
+        if listener is not None:
+            try:
+                listener.close()
+            except OSError:
+                pass
+
+        with self._clients_lock:
+            clients = list(self._clients)
+            self._clients.clear()
+        for client in clients:
+            try:
+                client.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                client.close()
+            except OSError:
+                pass
+
+        thread = self._accept_thread
+        self._accept_thread = None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=SHUTDOWN_JOIN_SECONDS)
+
+    def status_text(self) -> str:
+        """One-line summary for the ``status`` console command."""
+        host, port = self.address
+        uptime = max(0.0, time.monotonic() - self._started_at)
+        return (
+            f"Listening on {host}:{port} | uptime {uptime:.0f}s | "
+            f"clients: {self.client_count} | min players: {self.config.min_players}"
+        )
+
+    def _accept_loop(self) -> None:
+        """Track incoming sockets until shutdown."""
+        while not self._stop.is_set():
+            listener = self._listener
+            if listener is None:
+                break
+            try:
+                client, address = listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                if self._stop.is_set():
+                    break
+                LOGGER.exception("accept failed")
+                continue
+
+            LOGGER.info("Connection from %s:%s", *address[:2])
+            with self._clients_lock:
+                if self._stop.is_set():
+                    client.close()
+                    break
+                self._clients.add(client)
+
+    def _console_loop(self) -> None:
+        """Read host commands until ``quit`` or end-of-input."""
+        while not self._stop.is_set():
+            try:
+                line = self._input("> ")
+            except EOFError:
+                print()
+                return
+
+            command = line.strip().lower()
+            if not command:
+                continue
+            if command in {"quit", "exit"}:
+                return
+            if command == "help":
+                print(HELP_TEXT)
+            elif command == "status":
+                print(self.status_text())
+            else:
+                print(f"Unknown command: {command!r}. Type 'help' for commands.")

@@ -4,9 +4,9 @@ Run with:
     python server.py [--host HOST] [--port PORT] [--min-players N]
                      [--questions PATH] [--verbose]
 
-This scaffold owns argument parsing, configuration validation, and logging
-setup. The listener, lobby, and game loop are implemented in later phases, so
-the way the server is started will not change as those features land.
+This entry point owns argument parsing, configuration validation, and logging
+setup. ``server.app.ServerApp`` provides the listener, host console, and clean
+shutdown; game logic lands in later phases.
 """
 
 from __future__ import annotations
@@ -23,8 +23,7 @@ from common.config import (
     MIN_PLAYERS,
     ServerConfig,
 )
-
-LOGGER = logging.getLogger(__name__)
+from server.app import ServerApp
 
 
 def _port(value: str) -> int:
@@ -95,7 +94,7 @@ def configure_logging(verbose: bool) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Parse arguments and validate configuration; Phase 1 adds the listener."""
+    """Parse arguments, validate configuration, and run the server console."""
     args = build_parser().parse_args(argv)
     configure_logging(args.verbose)
 
@@ -111,15 +110,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Configuration error: {error}", file=sys.stderr)
         return 2
 
-    LOGGER.info("LANswer server scaffold; the network listener arrives in Phase 1.")
-    LOGGER.info(
-        "Configured for %s:%s | min players: %s | questions: %s",
-        config.host,
-        config.port,
-        config.min_players,
-        config.questions_path,
-    )
-    return 0
+    return ServerApp(config).run()
 
 
 if __name__ == "__main__":

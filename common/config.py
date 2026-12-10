@@ -68,8 +68,12 @@ class ServerConfig:
     def validation_errors(self) -> list[str]:
         """Return a list of configuration problems; empty means usable."""
         errors: list[str] = []
-        if not 1 <= self.port <= 65535:
-            errors.append(f"port must be between 1 and 65535, got {self.port}")
+        # Port 0 asks the OS for an ephemeral port; tests use it. The CLI
+        # still rejects 0, so interactive runs always get a known port.
+        if not 0 <= self.port <= 65535:
+            errors.append(
+                f"port must be between 0 and 65535 (0 = ephemeral), got {self.port}"
+            )
         if self.min_players < 1:
             errors.append(f"min_players must be at least 1, got {self.min_players}")
         if self.max_players < self.min_players:
