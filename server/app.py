@@ -4,9 +4,9 @@
 thread runs the host console, so ``input()`` stays simple and Ctrl+C triggers
 the same clean shutdown path as ``quit``.
 
-Task 1.1 owns the listener and console. Accepted sockets are wrapped in
-``ClientConnection`` so each has a reader thread and serialized sends; message
-dispatch (join/answer/pong) arrives in Task 1.3.
+Accepted sockets are wrapped in ``ClientConnection`` so each has a reader
+thread and serialized sends. ``join`` is handled here; ``answer`` and ``pong``
+arrive in later tasks.
 """
 
 from __future__ import annotations
@@ -20,8 +20,10 @@ import time
 from collections.abc import Callable, Iterable
 from typing import Any
 
+from common import messages
 from common.config import ServerConfig
 from server.connection import ClientConnection
+from server.registry import PlayerRegistry
 
 LOGGER = logging.getLogger(__name__)
 
@@ -33,6 +35,8 @@ Commands:
   help    show this help
   status  show server address and connection count
   quit    stop the server"""
+
+PHASE_LOBBY = "LOBBY"
 
 
 class ServerStartError(Exception):
@@ -118,6 +122,9 @@ class ServerApp:
         self._stop = threading.Event()
         self._clients: set[ClientConnection] = set()
         self._clients_lock = threading.Lock()
+        self._registry = PlayerRegistry()
+        # Task 2.1 replaces this with the GameSession phase.
+        self._phase = PHASE_LOBBY
         self._started_at = 0.0
 
     @property
@@ -202,7 +209,8 @@ class ServerApp:
         uptime = max(0.0, time.monotonic() - self._started_at)
         return (
             f"Listening on {host}:{port} | uptime {uptime:.0f}s | "
-            f"clients: {self.client_count} | min players: {self.config.min_players}"
+            f"clients: {self.client_count} | players: {self._registry.count} | "
+            f"phase: {self._phase} | min players: {self.config.min_players}"
         )
 
     def _accept_loop(self) -> None:
@@ -249,18 +257,85 @@ class ServerApp:
         connection: ClientConnection,
         message: dict[str, Any],
     ) -> None:
-        """Placeholder dispatch; Task 1.3 routes join/answer/pong."""
-        LOGGER.debug(
-            "Message %r from %s",
-            message.get("type"),
-            connection.address,
+        """Dispatch one inbound message on the connection's reader thread."""
+        message_type = message.get("type")
+        if message_type == messages.JOIN:
+            self._handle_join(connection, message)
+        else:
+            LOGGER.debug(
+                "Ignoring message %r from %s",
+                message_type,
+                connection.address,
+            )
+
+    def _handle_join(
+        self,
+        connection: ClientConnection,
+        message: dict[str, Any],
+    ) -> None:
+        """Validate and register a join, then broadcast the lobby roster."""
+        if self._registry.player_for(connection) is not None:
+            connection.send(
+                {"type": messages.JOIN_ERROR, "reason": "Already joined"}
+            )
+            return
+
+        if self._phase != PHASE_LOBBY:
+            connection.send(
+                {
+                    "type": messages.JOIN_ERROR,
+                    "reason": "Game already in progress",
+                }
+            )
+            return
+
+        try:
+            nickname = messages.parse_join(message)
+        except messages.MessageError as exc:
+            connection.send(
+                {"type": messages.JOIN_ERROR, "reason": str(exc)}
+            )
+            return
+
+        if not self._registry.try_register(nickname, connection):
+            connection.send(
+                {
+                    "type": messages.JOIN_ERROR,
+                    "reason": "Nickname already taken",
+                }
+            )
+            return
+
+        joined = connection.send(
+            {
+                "type": messages.JOIN_OK,
+                "nickname": nickname,
+                "player_count": self._registry.count,
+            }
         )
+        if not joined:
+            return
+        self._broadcast_lobby_update()
+
+    def _broadcast_lobby_update(self) -> None:
+        """Send the current lobby roster to every joined player."""
+        players = [player.nickname for player in self._registry.snapshot()]
+        self._broadcast({"type": messages.LOBBY_UPDATE, "players": players})
+
+    def _broadcast(self, message: dict[str, Any]) -> None:
+        """Send one message to every joined player (outside registry locks)."""
+        for player in self._registry.snapshot():
+            player.connection.send(message)
 
     def _on_disconnect(self, connection: ClientConnection) -> None:
-        """Remove a closed connection from the live set."""
+        """Remove a closed connection and its player."""
         with self._clients_lock:
             self._clients.discard(connection)
-        LOGGER.info("Disconnected %s", connection.address)
+        player = self._registry.remove(connection)
+        if player is not None:
+            LOGGER.info("%s left the lobby", player.nickname)
+        else:
+            LOGGER.info("Disconnected %s", connection.address)
 
     def _console_loop(self) -> None:
         """Read host commands until ``quit`` or end-of-input."""
