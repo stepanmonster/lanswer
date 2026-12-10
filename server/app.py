@@ -119,6 +119,7 @@ class ServerApp:
         self._listener: socket.socket | None = None
         self._bound_address: tuple[str, int] | None = None
         self._accept_thread: threading.Thread | None = None
+        self._heartbeat_thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._clients: set[ClientConnection] = set()
         self._clients_lock = threading.Lock()
@@ -163,6 +164,13 @@ class ServerApp:
         )
         self._accept_thread.start()
 
+        self._heartbeat_thread = threading.Thread(
+            target=self._heartbeat_loop,
+            name="lanswer-heartbeat",
+            daemon=True,
+        )
+        self._heartbeat_thread.start()
+
     def run(self) -> int:
         """Start the server, run the console, and shut down cleanly."""
         try:
@@ -202,6 +210,11 @@ class ServerApp:
         self._accept_thread = None
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=SHUTDOWN_JOIN_SECONDS)
+
+        heartbeat = self._heartbeat_thread
+        self._heartbeat_thread = None
+        if heartbeat is not None and heartbeat is not threading.current_thread():
+            heartbeat.join(timeout=SHUTDOWN_JOIN_SECONDS)
 
     def status_text(self) -> str:
         """One-line summary for the ``status`` console command."""
@@ -252,6 +265,26 @@ class ServerApp:
                 break
             connection.start()
 
+    def _heartbeat_loop(self) -> None:
+        """Ping every client and close any that have gone silent."""
+        while not self._stop.wait(self.config.heartbeat_interval):
+            with self._clients_lock:
+                connections = list(self._clients)
+            for connection in connections:
+                if self._stop.is_set():
+                    return
+                if (
+                    time.monotonic() - connection.last_activity
+                    > self.config.heartbeat_timeout
+                ):
+                    LOGGER.info(
+                        "Heartbeat timeout for %s",
+                        connection.address,
+                    )
+                    connection.close()
+                else:
+                    connection.send({"type": messages.PING})
+
     def _on_message(
         self,
         connection: ClientConnection,
@@ -261,6 +294,10 @@ class ServerApp:
         message_type = message.get("type")
         if message_type == messages.JOIN:
             self._handle_join(connection, message)
+        elif message_type == messages.PONG:
+            # The reader already marks every inbound chunk; handling pong
+            # explicitly keeps the liveness path obvious and avoids debug noise.
+            connection.mark_alive()
         else:
             LOGGER.debug(
                 "Ignoring message %r from %s",

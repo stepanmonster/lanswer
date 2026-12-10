@@ -90,3 +90,13 @@ class ClientConnectionTests(unittest.TestCase):
         connection.close()
 
         self.assertFalse(connection.send({"type": "ping"}))
+
+    def test_inbound_message_marks_activity(self) -> None:
+        connection, peer, messages, _ = self.make_connection()
+        before = connection.last_activity
+        time.sleep(0.02)
+
+        peer.sendall(b'{"type":"pong"}\n')
+
+        _wait_for(lambda: connection.last_activity > before)
+        self.assertEqual(messages, [{"type": "pong"}])

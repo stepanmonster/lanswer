@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import socket
 import threading
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -51,12 +52,22 @@ class ClientConnection:
         self._close_lock = threading.Lock()
         self._closed = threading.Event()
         self._reader_thread: threading.Thread | None = None
+        self._last_activity = time.monotonic()
         self._sock.settimeout(send_timeout)
 
     @property
     def is_closed(self) -> bool:
         """True once ``close()`` has started."""
         return self._closed.is_set()
+
+    @property
+    def last_activity(self) -> float:
+        """Monotonic time of the last bytes received from the peer."""
+        return self._last_activity
+
+    def mark_alive(self) -> None:
+        """Record inbound activity for heartbeat liveness checks."""
+        self._last_activity = time.monotonic()
 
     def start(self) -> None:
         """Start the reader thread."""
@@ -123,6 +134,7 @@ class ClientConnection:
                 if not chunk:
                     break
 
+                self.mark_alive()
                 try:
                     messages = self._framer.feed(chunk)
                 except ProtocolError as exc:
