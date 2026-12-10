@@ -1,0 +1,94 @@
+{
+  "questions": [
+    {
+      "text": "Which transport protocol does LANswer use?",
+      "choices": ["UDP", "TCP", "ICMP", "HTTP"],
+      "correct": 1,
+      "time_limit": 15
+    },
+    {
+      "text": "What does TCP guarantee that UDP does not?",
+      "choices": [
+        "Reliable, ordered delivery",
+        "Automatic encryption",
+        "Unlimited message size",
+        "No IP addresses"
+      ],
+      "correct": 0,
+      "time_limit": 15
+    },
+    {
+      "text": "How are LANswer messages separated on the wire?",
+      "choices": [
+        "A fixed-length header",
+        "A null byte after each message",
+        "A newline after each JSON object",
+        "An HTTP status line"
+      ],
+      "correct": 2,
+      "time_limit": 15
+    },
+    {
+      "text": "Why is newline-delimited JSON useful for this project?",
+      "choices": [
+        "It is human-readable and easy to debug",
+        "It compresses every message",
+        "It hides the message type",
+        "It works only over UDP"
+      ],
+      "correct": 0,
+      "time_limit": 15
+    },
+    {
+      "text": "Who calculates player scores in LANswer?",
+      "choices": [
+        "Each client",
+        "The host's browser",
+        "The server",
+        "The network switch"
+      ],
+      "correct": 2,
+      "time_limit": 15
+    },
+    {
+      "text": "What is the server-side scoring based on?",
+      "choices": [
+        "Answer length",
+        "Correctness and response speed",
+        "Nickname length",
+        "Connection order"
+      ],
+      "correct": 1,
+      "time_limit": 15
+    },
+    {
+      "text": "What does a heartbeat detect?",
+      "choices": [
+        "Slow DNS lookups",
+        "Half-open or silent connections",
+        "Duplicate nicknames",
+        "Malformed JSON"
+      ],
+      "correct": 1,
+      "time_limit": 15
+    },
+    {
+      "text": "Which Python module provides the socket API?",
+      "choices": ["json", "socket", "threading", "tkinter"],
+      "correct": 1,
+      "time_limit": 15
+    },
+    {
+      "text": "What is the maximum allowed message line size?",
+      "choices": ["8 KiB", "1 MiB", "64 bytes", "Unlimited"],
+      "correct": 0,
+      "time_limit": 15
+    },
+    {
+      "text": "Which message does a client send in reply to a server ping?",
+      "choices": ["join", "pong", "answer", "result"],
+      "correct": 1,
+      "time_limit": 15
+    }
+  ]
+}
