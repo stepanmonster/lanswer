@@ -463,15 +463,20 @@ class ServerApp:
                 if question is None:
                     break
                 self._run_question(question)
-                if self._stop.is_set():
+                if (
+                    self._stop.is_set()
+                    or self._game.phase is not GamePhase.REVEAL
+                ):
                     break
                 if not self._game.next_question():
                     break
                 if self._stop.wait(self.config.intermission_seconds):
                     break
 
-            if not self._stop.is_set():
+            if not self._stop.is_set() and self._game.phase is GamePhase.ENDED:
                 self._finish_game()
+            elif not self._stop.is_set() and self._game.phase is GamePhase.LOBBY:
+                print("All players disconnected. Back to lobby.")
         except GameStateError as exc:
             LOGGER.warning("Game state error: %s", exc)
         except Exception:
@@ -510,7 +515,7 @@ class ServerApp:
         )
         self._question_started_at = None
         self._question_deadline = None
-        if self._stop.is_set():
+        if self._stop.is_set() or self._game.phase is not GamePhase.QUESTION:
             return
 
         print("All players answered." if complete else "Time is up.")
@@ -606,6 +611,7 @@ class ServerApp:
                 "reason": "disconnected",
             }
         )
+        self._game.remove_player(player.nickname)
         if self._game.phase is GamePhase.LOBBY:
             self._broadcast_lobby_update()
 

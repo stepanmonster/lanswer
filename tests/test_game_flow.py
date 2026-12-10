@@ -188,6 +188,89 @@ class GameFlowTests(unittest.TestCase):
             ],
         )
 
+    def test_disconnect_mid_question_lets_remaining_player_finish(self) -> None:
+        app = self._start_single_question_server(min_players=2)
+
+        alice = GameClient(app.address)
+        self.addCleanup(alice.close)
+        bob = GameClient(app.address)
+        self.addCleanup(bob.close)
+        alice.join("alice")
+        bob.join("bob")
+        alice.read_until("lobby_update")
+
+        self.assertTrue(app.start_game())
+        alice.read_until("question")
+        bob.read_until("question")
+
+        started = time.monotonic()
+        alice.send({"type": "answer", "question_index": 0, "choice": 0})
+        bob.close()
+
+        messages = alice.read_until("game_over", timeout=2.0)
+        elapsed = time.monotonic() - started
+
+        self.assertLess(elapsed, 2.0)
+        left = next(m for m in messages if m.get("type") == "player_left")
+        self.assertEqual(left["nickname"], "bob")
+        self.assertEqual(left["reason"], "disconnected")
+        leaderboard = next(m for m in messages if m.get("type") == "leaderboard")
+        self.assertEqual(
+            [entry["nickname"] for entry in leaderboard["standings"]],
+            ["alice"],
+        )
+        alice.read_until("lobby_update", timeout=2.0)
+        self.assertIn("phase: LOBBY", app.status_text())
+
+    def test_all_players_disconnecting_mid_game_aborts_to_lobby(self) -> None:
+        app = self._start_single_question_server(min_players=1)
+
+        alice = GameClient(app.address)
+        self.addCleanup(alice.close)
+        alice.join("alice")
+
+        self.assertTrue(app.start_game())
+        alice.read_until("question")
+        alice.close()
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            status = app.status_text()
+            if "players: 0" in status and "phase: LOBBY" in status:
+                break
+            time.sleep(0.02)
+        else:
+            self.fail(f"server did not abort to lobby: {app.status_text()}")
+
+        carol = GameClient(app.address)
+        self.addCleanup(carol.close)
+        carol.join("carol")
+        self.assertIn("players: 1", app.status_text())
+
+    def _start_single_question_server(self, *, min_players: int) -> ServerApp:
+        questions = [
+            Question(
+                text="Long question?",
+                choices=("A", "B"),
+                correct=0,
+                time_limit=5,
+            ),
+        ]
+        config = ServerConfig(
+            host="127.0.0.1",
+            port=0,
+            min_players=min_players,
+            intermission_seconds=0.0,
+            heartbeat_interval=1.0,
+            heartbeat_timeout=5.0,
+            send_timeout=1.0,
+        )
+        app = ServerApp(config, questions=questions)
+        with contextlib.redirect_stdout(io.StringIO()):
+            app.start()
+        self.addCleanup(app.shutdown)
+        return app
+
     def _read_round(self, client: GameClient) -> dict[str, object]:
         messages = client.read_until("leaderboard")
         result = next(m for m in messages if m.get("type") == "result")

@@ -6,7 +6,7 @@ import threading
 import time
 import unittest
 
-from server.game import GameSession
+from server.game import GamePhase, GameSession
 from server.questions import Question
 
 
@@ -107,6 +107,47 @@ class RoundWaitTests(unittest.TestCase):
         self.assertFalse(
             self.game.wait_for_answers(time.monotonic() + 1.0)
         )
+
+    def test_removing_unanswered_player_wakes_waiter_to_complete(self) -> None:
+        self.game.start_game(["alice", "bob"])
+        self.game.record_answer("alice", 0, 1.0)
+        result: list[bool] = []
+        thread = threading.Thread(
+            target=lambda: result.append(
+                self.game.wait_for_answers(time.monotonic() + 5.0)
+            ),
+            daemon=True,
+        )
+        thread.start()
+        time.sleep(0.05)
+
+        self.assertTrue(self.game.remove_player("bob"))
+        self.assertFalse(self.game.remove_player("bob"))
+        thread.join(timeout=1.0)
+
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(result, [True])
+        self.assertEqual(self.game.player_count, 1)
+
+    def test_removing_last_player_aborts_to_lobby_and_wakes_waiter(self) -> None:
+        self.game.start_game(["alice"])
+        result: list[bool] = []
+        thread = threading.Thread(
+            target=lambda: result.append(
+                self.game.wait_for_answers(time.monotonic() + 5.0)
+            ),
+            daemon=True,
+        )
+        thread.start()
+        time.sleep(0.05)
+
+        self.assertTrue(self.game.remove_player("alice"))
+        thread.join(timeout=1.0)
+
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(result, [False])
+        self.assertIs(self.game.phase, GamePhase.LOBBY)
+        self.assertEqual(self.game.player_count, 0)
 
 
 class ScoreAggregationTests(unittest.TestCase):

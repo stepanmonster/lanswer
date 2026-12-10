@@ -162,6 +162,23 @@ class GameSession:
             if nickname in self._scores:
                 self._scores[nickname] += points
 
+    def remove_player(self, nickname: str) -> bool:
+        """Drop a disconnected player and wake any round wait.
+
+        If no players remain, the session resets to the lobby so the game loop
+        aborts cleanly instead of waiting for a deadline.
+        """
+        with self._condition:
+            if nickname not in self._scores:
+                return False
+            self._scores.pop(nickname, None)
+            self._answers.pop(nickname, None)
+            if not self._scores:
+                self.return_to_lobby()
+            else:
+                self._condition.notify_all()
+            return True
+
     def standings(self) -> list[tuple[str, int]]:
         """Return ``(nickname, score)`` pairs sorted by score desc, then name."""
         with self._lock:
@@ -215,4 +232,6 @@ class GameSession:
 
     def _all_answered(self) -> bool:
         """True when every score-bearing player has answered this round."""
-        return all(nickname in self._answers for nickname in self._scores)
+        return bool(self._scores) and all(
+            nickname in self._answers for nickname in self._scores
+        )
