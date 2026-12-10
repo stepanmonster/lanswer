@@ -8,6 +8,7 @@ state into frozen objects so callers can read it without holding the lock.
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -55,6 +56,7 @@ class GameSession:
             raise ValueError("GameSession requires at least one question")
         self._questions = tuple(questions)
         self._lock = threading.RLock()
+        self._condition = threading.Condition(self._lock)
         self._phase = GamePhase.LOBBY
         self._question_index = -1
         self._scores: dict[str, int] = {}
@@ -94,7 +96,7 @@ class GameSession:
     def start_game(self, players: Iterable[str]) -> None:
         """Start a new game with zeroed scores for ``players``."""
         nicknames = list(players)
-        with self._lock:
+        with self._condition:
             if self._phase is not GamePhase.LOBBY:
                 raise GameStateError("Game can only start from the lobby")
             if not nicknames:
@@ -103,10 +105,11 @@ class GameSession:
             self._answers.clear()
             self._question_index = 0
             self._phase = GamePhase.QUESTION
+            self._condition.notify_all()
 
     def record_answer(self, nickname: str, choice: int, elapsed: float) -> bool:
         """Store the first on-time answer; return ``False`` when ignored."""
-        with self._lock:
+        with self._condition:
             if self._phase is not GamePhase.QUESTION:
                 return False
             if nickname not in self._scores or nickname in self._answers:
@@ -123,36 +126,82 @@ class GameSession:
                 return False
 
             self._answers[nickname] = Answer(choice=choice, elapsed=elapsed)
+            self._condition.notify_all()
             return True
+
+    def wait_for_answers(
+        self,
+        deadline: float,
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> bool:
+        """Wait until every player answers or the deadline passes.
+
+        Returns ``True`` when the round closed because all players answered,
+        ``False`` when the deadline passed, the phase changed, or ``stop_event``
+        was set.
+        """
+        with self._condition:
+            while self._phase is GamePhase.QUESTION:
+                if self._all_answered():
+                    return True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                if stop_event is not None and stop_event.is_set():
+                    return False
+                wait_time = remaining
+                if stop_event is not None:
+                    wait_time = min(remaining, 0.1)
+                self._condition.wait(wait_time)
+            return False
+
+    def add_score(self, nickname: str, points: int) -> None:
+        """Add points to a registered player's total."""
+        with self._condition:
+            if nickname in self._scores:
+                self._scores[nickname] += points
+
+    def standings(self) -> list[tuple[str, int]]:
+        """Return ``(nickname, score)`` pairs sorted by score desc, then name."""
+        with self._lock:
+            return sorted(
+                self._scores.items(),
+                key=lambda item: (-item[1], item[0]),
+            )
 
     def reveal(self) -> None:
         """Move from the question phase to the reveal phase."""
-        with self._lock:
+        with self._condition:
             if self._phase is not GamePhase.QUESTION:
                 raise GameStateError("No question is open to reveal")
             self._phase = GamePhase.REVEAL
+            self._condition.notify_all()
 
     def next_question(self) -> bool:
         """Advance after reveal; return ``False`` when the game has ended."""
-        with self._lock:
+        with self._condition:
             if self._phase is not GamePhase.REVEAL:
                 raise GameStateError("Reveal the current question first")
             if self._question_index + 1 >= len(self._questions):
                 self._phase = GamePhase.ENDED
+                self._condition.notify_all()
                 return False
 
             self._question_index += 1
             self._answers.clear()
             self._phase = GamePhase.QUESTION
+            self._condition.notify_all()
             return True
 
     def return_to_lobby(self) -> None:
         """Reset scores and answers and return to the lobby."""
-        with self._lock:
+        with self._condition:
             self._phase = GamePhase.LOBBY
             self._question_index = -1
             self._scores.clear()
             self._answers.clear()
+            self._condition.notify_all()
 
     def snapshot(self) -> GameSnapshot:
         """Return an immutable copy of the current state."""
@@ -163,3 +212,7 @@ class GameSession:
                 scores=MappingProxyType(dict(self._scores)),
                 answers=MappingProxyType(dict(self._answers)),
             )
+
+    def _all_answered(self) -> bool:
+        """True when every score-bearing player has answered this round."""
+        return all(nickname in self._answers for nickname in self._scores)
