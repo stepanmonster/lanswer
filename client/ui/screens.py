@@ -117,21 +117,54 @@ class ConnectScreen(ttk.Frame):
 
 
 class LobbyScreen(ttk.Frame):
-    """Plain lobby waiting screen (expanded with full roster controls in Task 3.3)."""
+    """Plain lobby waiting screen showing the live player roster and notices."""
 
     def __init__(self, parent: tk.Misc) -> None:
         super().__init__(parent, padding=16)
+        self._players: list[str] = []
+
         self.header_var = tk.StringVar(value="Lobby")
+        self.count_var = tk.StringVar(value="Players (0):")
         self.status_var = tk.StringVar(value="Waiting for host to start the game...")
+        self.notice_var = tk.StringVar(value="")
 
         self.columnconfigure(0, weight=1)
+        self.rowconfigure(2, weight=1)
+
         ttk.Label(self, textvariable=self.header_var).grid(
             row=0, column=0, sticky="w", pady=(0, 8)
         )
+        ttk.Label(self, textvariable=self.count_var).grid(
+            row=1, column=0, sticky="w", pady=(0, 4)
+        )
+
+        self.player_listbox = tk.Listbox(self, height=8, exportselection=False)
+        self.player_listbox.grid(row=2, column=0, sticky="nsew", pady=(0, 8))
+
         ttk.Label(self, textvariable=self.status_var).grid(
-            row=1, column=0, sticky="w"
+            row=3, column=0, sticky="w", pady=(0, 4)
+        )
+        ttk.Label(self, textvariable=self.notice_var).grid(
+            row=4, column=0, sticky="w"
         )
 
     def set_joined(self, nickname: str) -> None:
-        """Show the registered nickname upon entering the lobby."""
+        """Reset lobby view for the newly joined session."""
         self.header_var.set(f"Lobby — joined as {nickname}")
+        self.notice_var.set("")
+        self.set_players([nickname] if nickname else [])
+
+    def set_players(self, players: list[str]) -> None:
+        """Replace the displayed player list from a ``lobby_update`` event."""
+        self._players = [str(name) for name in players]
+        self.count_var.set(f"Players ({len(self._players)}):")
+        self.player_listbox.delete(0, tk.END)
+        for name in self._players:
+            self.player_listbox.insert(tk.END, name)
+
+    def on_player_left(self, nickname: str, reason: str = "disconnected") -> None:
+        """Update the roster and show a notice when another player leaves."""
+        self.notice_var.set(f"{nickname} {reason}.")
+        updated = [name for name in self._players if name != nickname]
+        if len(updated) != len(self._players):
+            self.set_players(updated)

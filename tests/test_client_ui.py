@@ -38,7 +38,9 @@ class FakeNetwork:
         self.closed = True
 
 
-class ConnectScreenTests(unittest.TestCase):
+class _TkAppTestCase(unittest.TestCase):
+    """Base test case that initializes and cleanly collects Tk state."""
+
     def setUp(self) -> None:
         self.root = tk.Tk()
         self.root.withdraw()
@@ -59,6 +61,9 @@ class ConnectScreenTests(unittest.TestCase):
         self.app = None  # type: ignore[assignment]
         self.root = None  # type: ignore[assignment]
         gc.collect()
+
+
+class ConnectScreenTests(_TkAppTestCase):
 
     def test_defaults_prefill_host_and_port(self) -> None:
         screen = self.app.connect_screen
@@ -142,3 +147,51 @@ class ConnectScreenTests(unittest.TestCase):
         except tk.TclError:
             exists = False
         self.assertFalse(exists)
+
+
+class LobbyScreenTests(_TkAppTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.app.connect_screen.nickname_var.set("alice")
+        self.app.connect_screen.submit()
+        self.network.events.put(
+            {"type": "join_ok", "nickname": "alice", "player_count": 1}
+        )
+        self.app.process_events()
+
+    def test_lobby_update_renders_player_listbox_and_count(self) -> None:
+        self.network.events.put(
+            {"type": "lobby_update", "players": ["alice", "bob"]}
+        )
+        self.app.process_events()
+
+        screen = self.app.lobby_screen
+        self.assertEqual(list(screen.player_listbox.get(0, tk.END)), ["alice", "bob"])
+        self.assertIn("2", screen.count_var.get())
+        self.assertIn("Waiting", screen.status_var.get())
+
+    def test_player_left_updates_roster_and_notice(self) -> None:
+        self.network.events.put(
+            {"type": "lobby_update", "players": ["alice", "bob"]}
+        )
+        self.network.events.put(
+            {"type": "player_left", "nickname": "bob", "reason": "disconnected"}
+        )
+        self.app.process_events()
+
+        screen = self.app.lobby_screen
+        self.assertEqual(list(screen.player_listbox.get(0, tk.END)), ["alice"])
+        self.assertIn("bob", screen.notice_var.get())
+
+    def test_disconnect_in_lobby_returns_to_connect_with_notice(self) -> None:
+        self.network.events.put(
+            {"type": "disconnected", "reason": "Server closed the connection"}
+        )
+        self.app.process_events()
+
+        self.assertIs(self.app.current_screen, self.app.connect_screen)
+        self.assertEqual(
+            self.app.connect_screen.status_var.get(),
+            "Server closed the connection",
+        )
+        self.assertEqual(str(self.app.connect_screen.connect_button["state"]), "normal")

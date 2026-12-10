@@ -60,6 +60,8 @@ class QuizClientApp:
         self._handlers: dict[str, Callable[[dict[str, Any]], None]] = {
             "join_ok": self._on_join_ok,
             "join_error": self._on_join_error,
+            "lobby_update": self._on_lobby_update,
+            "player_left": self._on_player_left,
             DISCONNECTED: self._on_disconnected,
         }
 
@@ -123,6 +125,16 @@ class QuizClientApp:
         reason = str(event.get("reason", "Could not join the game."))
         self.connect_screen.show_error(reason)
         self.show_screen(self.connect_screen)
+
+    def _on_lobby_update(self, event: dict[str, Any]) -> None:
+        players = event.get("players", [])
+        if isinstance(players, list):
+            self.lobby_screen.set_players([str(name) for name in players])
+
+    def _on_player_left(self, event: dict[str, Any]) -> None:
+        nickname = str(event.get("nickname", "A player"))
+        reason = str(event.get("reason", "disconnected"))
+        self.lobby_screen.on_player_left(nickname, reason)
 
     def _on_disconnected(self, event: dict[str, Any]) -> None:
         reason = str(event.get("reason", "Disconnected from server."))
