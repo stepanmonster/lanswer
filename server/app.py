@@ -4,9 +4,9 @@
 thread runs the host console, so ``input()`` stays simple and Ctrl+C triggers
 the same clean shutdown path as ``quit``.
 
-Task 1.1 only tracks accepted sockets so ``status`` can report connections and
-shutdown can close them. Task 1.2 replaces that tracking with a
-``ClientConnection`` and a reader thread per client.
+Task 1.1 owns the listener and console. Accepted sockets are wrapped in
+``ClientConnection`` so each has a reader thread and serialized sends; message
+dispatch (join/answer/pong) arrives in Task 1.3.
 """
 
 from __future__ import annotations
@@ -18,8 +18,10 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterable
+from typing import Any
 
 from common.config import ServerConfig
+from server.connection import ClientConnection
 
 LOGGER = logging.getLogger(__name__)
 
@@ -114,7 +116,7 @@ class ServerApp:
         self._bound_address: tuple[str, int] | None = None
         self._accept_thread: threading.Thread | None = None
         self._stop = threading.Event()
-        self._clients: set[socket.socket] = set()
+        self._clients: set[ClientConnection] = set()
         self._clients_lock = threading.Lock()
         self._started_at = 0.0
 
@@ -127,7 +129,7 @@ class ServerApp:
 
     @property
     def client_count(self) -> int:
-        """Number of tracked connections (placeholder until Task 1.2)."""
+        """Number of live client connections."""
         with self._clients_lock:
             return len(self._clients)
 
@@ -184,17 +186,10 @@ class ServerApp:
                 pass
 
         with self._clients_lock:
-            clients = list(self._clients)
+            connections = list(self._clients)
             self._clients.clear()
-        for client in clients:
-            try:
-                client.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                client.close()
-            except OSError:
-                pass
+        for connection in connections:
+            connection.close()
 
         thread = self._accept_thread
         self._accept_thread = None
@@ -211,7 +206,7 @@ class ServerApp:
         )
 
     def _accept_loop(self) -> None:
-        """Track incoming sockets until shutdown."""
+        """Accept sockets and hand each one to a ``ClientConnection``."""
         while not self._stop.is_set():
             listener = self._listener
             if listener is None:
@@ -226,12 +221,46 @@ class ServerApp:
                 LOGGER.exception("accept failed")
                 continue
 
-            LOGGER.info("Connection from %s:%s", *address[:2])
+            peer = (address[0], address[1])
+            LOGGER.info("Connection from %s:%s", *peer)
+            try:
+                connection = ClientConnection(
+                    client,
+                    peer,
+                    on_message=self._on_message,
+                    on_disconnect=self._on_disconnect,
+                    send_timeout=self.config.send_timeout,
+                )
+            except OSError:
+                client.close()
+                continue
+
             with self._clients_lock:
-                if self._stop.is_set():
-                    client.close()
-                    break
-                self._clients.add(client)
+                stopping = self._stop.is_set()
+                if not stopping:
+                    self._clients.add(connection)
+            if stopping:
+                connection.close()
+                break
+            connection.start()
+
+    def _on_message(
+        self,
+        connection: ClientConnection,
+        message: dict[str, Any],
+    ) -> None:
+        """Placeholder dispatch; Task 1.3 routes join/answer/pong."""
+        LOGGER.debug(
+            "Message %r from %s",
+            message.get("type"),
+            connection.address,
+        )
+
+    def _on_disconnect(self, connection: ClientConnection) -> None:
+        """Remove a closed connection from the live set."""
+        with self._clients_lock:
+            self._clients.discard(connection)
+        LOGGER.info("Disconnected %s", connection.address)
 
     def _console_loop(self) -> None:
         """Read host commands until ``quit`` or end-of-input."""
