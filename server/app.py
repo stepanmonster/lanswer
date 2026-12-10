@@ -323,19 +323,34 @@ class ServerApp:
         self._broadcast({"type": messages.LOBBY_UPDATE, "players": players})
 
     def _broadcast(self, message: dict[str, Any]) -> None:
-        """Send one message to every joined player (outside registry locks)."""
+        """Send one message to every live player (outside registry locks)."""
         for player in self._registry.snapshot():
+            if player.connection.is_closed:
+                continue
             player.connection.send(message)
 
     def _on_disconnect(self, connection: ClientConnection) -> None:
-        """Remove a closed connection and its player."""
+        """Remove a closed connection and notify the remaining players."""
         with self._clients_lock:
             self._clients.discard(connection)
         player = self._registry.remove(connection)
-        if player is not None:
-            LOGGER.info("%s left the lobby", player.nickname)
-        else:
+        if player is None:
             LOGGER.info("Disconnected %s", connection.address)
+            return
+
+        LOGGER.info("%s disconnected", player.nickname)
+        if self._stop.is_set():
+            return
+
+        self._broadcast(
+            {
+                "type": messages.PLAYER_LEFT,
+                "nickname": player.nickname,
+                "reason": "disconnected",
+            }
+        )
+        if self._phase == PHASE_LOBBY:
+            self._broadcast_lobby_update()
 
     def _console_loop(self) -> None:
         """Read host commands until ``quit`` or end-of-input."""
