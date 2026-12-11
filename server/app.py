@@ -324,6 +324,8 @@ class ServerApp:
             self._handle_join(connection, message)
         elif message_type == messages.DISPLAY_JOIN:
             self._handle_display_join(connection)
+        elif message_type == messages.START_GAME:
+            self._handle_start_game(connection)
         elif message_type == messages.ANSWER:
             self._handle_answer(connection, message)
         elif message_type == messages.PONG:
@@ -352,6 +354,20 @@ class ServerApp:
             self._displays.add(connection)
         players = [player.nickname for player in self._registry.snapshot()]
         connection.send({"type": messages.DISPLAY_OK, "players": players})
+
+    def _handle_start_game(self, connection: ClientConnection) -> None:
+        """Start the game for a host display running on the server machine."""
+        if not self._is_display(connection) or not connection.address[0].startswith(
+            "127."
+        ):
+            reason = "Start is only allowed from the host display on the server PC (127.0.0.1)."
+        elif self.start_game():
+            return
+        elif self._registry.count < self.config.min_players:
+            reason = f"Need at least {self.config.min_players} player(s) to start."
+        else:
+            reason = "Could not start. Check the server console."
+        connection.send({"type": messages.START_ERROR, "reason": reason})
 
     def _handle_join(
         self,

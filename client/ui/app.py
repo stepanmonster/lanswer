@@ -1,4 +1,4 @@
-"""Plain Tkinter application shell and event pump for the LANswer client.
+"""Tkinter application shell and event pump for the LANswer client.
 
 ``QuizClientApp`` manages screen transitions and polls ``ClientNetwork`` on
 the Tkinter main thread via ``after(50, ...)``. Only the UI thread ever reads or
@@ -14,6 +14,7 @@ from tkinter import ttk
 from typing import Any
 
 from client.network import ClientNetwork, DISCONNECTED
+from client.ui.theme import apply_theme
 from client.ui.screens import (
     ConnectScreen,
     GameOverScreen,
@@ -43,9 +44,11 @@ class QuizClientApp:
         self._network = network if network is not None else ClientNetwork()
         self._poll_interval_ms = poll_interval_ms
         self._poll_after_id: str | None = None
+        self._nickname: str = ""
         self.closed = False
 
-        self._root.title("LANswer")
+        self._root.title("LANswer — UPV Edition")
+        apply_theme(self._root)
         self._root.columnconfigure(0, weight=1)
         self._root.rowconfigure(0, weight=1)
         self._root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -138,6 +141,7 @@ class QuizClientApp:
         self._schedule_poll()
 
     def _handle_connect(self, host: str, port: int, nickname: str) -> None:
+        self._nickname = nickname
         self._network.connect(host, port, nickname)
 
     def _handle_answer(self, question_index: int, choice: int) -> None:
@@ -147,7 +151,8 @@ class QuizClientApp:
         self.show_screen(self.lobby_screen)
 
     def _on_join_ok(self, event: dict[str, Any]) -> None:
-        nickname = str(event.get("nickname", ""))
+        nickname = str(event.get("nickname", self._nickname))
+        self._nickname = nickname
         self.question_screen.cancel_countdown()
         self.connect_screen.set_pending(False)
         self.lobby_screen.set_joined(nickname)
@@ -206,6 +211,7 @@ class QuizClientApp:
             correct_choice=int(event.get("correct_choice", -1)),
             choices=self.question_screen.choices,
             standings=standings,
+            player_nickname=self._nickname,
         )
         self.show_screen(self.result_screen)
 
