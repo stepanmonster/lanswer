@@ -1,4 +1,4 @@
-"""Plain read-only Tkinter host display for the LANswer quiz server."""
+"""UPV-themed read-only Tkinter host display for the LANswer quiz server."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from tkinter import ttk
 from typing import Any
 
 from client.network import ClientNetwork, DISCONNECTED
+from client.ui import theme
 from client.ui.screens import (
     COUNTDOWN_INTERVAL_MS,
     GameOverScreen,
@@ -22,7 +23,7 @@ POLL_INTERVAL_MS = 50
 
 
 class _ReadOnlyQuestionScreen(ttk.Frame):
-    """Plain read-only question display with countdown (no answer buttons)."""
+    """Projector-ready question display with smooth countdown and staggered UPV tiles."""
 
     def __init__(
         self,
@@ -30,11 +31,12 @@ class _ReadOnlyQuestionScreen(ttk.Frame):
         *,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        super().__init__(parent, padding=16)
+        super().__init__(parent, padding=24)
         self._clock = clock
         self._active = False
         self._deadline = 0.0
         self._countdown_after_id: str | None = None
+        self._stagger_ids: list[str] = []
         self.choices: list[str] = []
 
         self.progress_var = tk.StringVar(value="")
@@ -45,21 +47,52 @@ class _ReadOnlyQuestionScreen(ttk.Frame):
         self.columnconfigure(0, weight=1)
 
         header = ttk.Frame(self)
-        header.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 10))
         header.columnconfigure(0, weight=1)
-        ttk.Label(header, textvariable=self.progress_var).grid(
+        ttk.Label(header, textvariable=self.progress_var, style="Accent.TLabel").grid(
             row=0, column=0, sticky="w"
         )
-        ttk.Label(header, textvariable=self.countdown_var).grid(
+        ttk.Label(header, textvariable=self.countdown_var, style="Bold.TLabel").grid(
             row=0, column=1, sticky="e"
         )
+        self._duration = 0.0
+        self.countdown_bar = theme.CountdownBar(header)
+        self.countdown_bar.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
 
-        ttk.Label(self, textvariable=self.question_var, wraplength=480).grid(
-            row=1, column=0, sticky="w", pady=(0, 12)
+        q_card = tk.Frame(
+            self,
+            bg=theme.PANEL,
+            highlightbackground=theme.UP_MAROON,
+            highlightthickness=2,
+            padx=20,
+            pady=20,
         )
-        ttk.Label(self, textvariable=self.choices_var, wraplength=480).grid(
-            row=2, column=0, sticky="w"
-        )
+        q_card.grid(row=1, column=0, sticky="ew", pady=18)
+        q_card.columnconfigure(0, weight=1)
+
+        tk.Label(
+            q_card,
+            textvariable=self.question_var,
+            wraplength=760,
+            font=theme.HEADING,
+            bg=theme.PANEL,
+            fg=theme.TEXT,
+            justify="center",
+        ).grid(row=0, column=0)
+
+        self._choices_frame = ttk.Frame(self)
+        self._choices_frame.grid(row=2, column=0, sticky="nsew")
+        self._choices_frame.columnconfigure((0, 1), weight=1, uniform="tile")
+        self._choices_frame.rowconfigure((0, 1), weight=1, uniform="tile")
+        self.rowconfigure(2, weight=1)
+
+    def _cancel_stagger(self) -> None:
+        for aid in self._stagger_ids:
+            try:
+                self.after_cancel(aid)
+            except tk.TclError:
+                pass
+        self._stagger_ids.clear()
 
     def set_question(
         self,
@@ -72,6 +105,7 @@ class _ReadOnlyQuestionScreen(ttk.Frame):
     ) -> None:
         """Render the active question and choices read-only and start countdown."""
         self.cancel_countdown()
+        self._cancel_stagger()
         self._active = True
         self._deadline = self._clock() + max(0.0, float(time_limit))
         self.choices = list(choices)
@@ -80,6 +114,37 @@ class _ReadOnlyQuestionScreen(ttk.Frame):
         self.question_var.set(text)
         lines = [f"{chr(65 + idx)}. {choice}" for idx, choice in enumerate(choices)]
         self.choices_var.set("\n".join(lines))
+        self._duration = float(time_limit)
+
+        for tile in self._choices_frame.winfo_children():
+            tile.destroy()
+
+        for idx, choice in enumerate(choices):
+            shape, color = theme.TILES[idx % len(theme.TILES)]
+            lbl = tk.Label(
+                self._choices_frame,
+                text=f"{shape}  {choice}",
+                bg=color,
+                fg=theme.TEXT,
+                font=theme.HEADING,
+                wraplength=340,
+                pady=24,
+                highlightthickness=2,
+                highlightbackground=theme.ACCENT,
+            )
+
+            def _place(w: tk.Label = lbl, i: int = idx) -> None:
+                if w.winfo_exists():
+                    w.grid(row=i // 2, column=i % 2, sticky="nsew", padx=8, pady=8)
+
+            if idx == 0:
+                _place()
+            else:
+                try:
+                    aid = self.after(idx * 50, _place)
+                    self._stagger_ids.append(aid)
+                except tk.TclError:
+                    _place()
 
         remaining = self._refresh_countdown()
         if remaining > 0:
@@ -88,6 +153,7 @@ class _ReadOnlyQuestionScreen(ttk.Frame):
     def cancel_countdown(self) -> None:
         """Cancel any pending countdown ``after`` callback."""
         self._active = False
+        self._cancel_stagger()
         if self._countdown_after_id is not None:
             try:
                 self.after_cancel(self._countdown_after_id)
@@ -98,6 +164,10 @@ class _ReadOnlyQuestionScreen(ttk.Frame):
     def _refresh_countdown(self) -> int:
         remaining = math.ceil(max(0.0, self._deadline - self._clock()))
         self.countdown_var.set(f"Time left: {remaining}s")
+        if self._duration > 0:
+            self.countdown_bar.set_fraction(
+                (self._deadline - self._clock()) / self._duration
+            )
         return remaining
 
     def _schedule_countdown(self) -> None:
@@ -134,7 +204,8 @@ class HostDisplayApp:
         self._poll_after_id: str | None = None
         self.closed = False
 
-        self._root.title("LANswer — Host Display")
+        self._root.title("LANswer — UPV Host Display")
+        theme.apply_theme(self._root)
         self._root.columnconfigure(0, weight=1)
         self._root.rowconfigure(0, weight=1)
         self._root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -149,8 +220,13 @@ class HostDisplayApp:
         self.status_var = tk.StringVar(value="")
 
         self.connect_screen = self._build_connect_screen()
+        
         self.lobby_screen = LobbyScreen(self._container)
-        self.lobby_screen.header_var.set("Host Display — Lobby")
+        self.lobby_screen.header_var.set("UPV Host Display — Lobby")
+        self.start_button = ttk.Button(
+            self.lobby_screen, text="Start game", command=self.submit_start
+        )
+        self.start_button.grid(row=5, column=0, sticky="ew", pady=(12, 0))
         self.question_screen = _ReadOnlyQuestionScreen(self._container, clock=clock)
         self.leaderboard_screen = ResultScreen(self._container)
         self.game_over_screen = GameOverScreen(
@@ -170,32 +246,52 @@ class HostDisplayApp:
             "leaderboard": self._on_leaderboard,
             "game_over": self._on_game_over,
             DISCONNECTED: self._on_disconnected,
+            "start_error": self._on_start_error,
         }
 
         self._schedule_poll()
-
+    def _on_start_error(self, event: dict[str, Any]) -> None:
+        self.start_button.configure(state="normal")
+        self.lobby_screen.notice_var.set(
+            str(event.get("reason", "Could not start the game."))
+        )
     def _build_connect_screen(self) -> ttk.Frame:
-        frame = ttk.Frame(self._container, padding=16)
+        frame = ttk.Frame(self._container, padding=24)
         frame.columnconfigure(1, weight=1)
-        ttk.Label(frame, text="LANswer — Host Display").grid(
-            row=0, column=0, columnspan=2, sticky="w", pady=(0, 12)
+
+        banner = tk.Frame(frame, bg=theme.UP_MAROON, height=6)
+        banner.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 16))
+        tk.Frame(banner, bg=theme.ACCENT, height=2).pack(side="bottom", fill="x")
+
+        ttk.Label(frame, text="LANswer Host", style="Title.TLabel").grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=(0, 2)
         )
-        ttk.Label(frame, text="Server IP:").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Label(
+            frame,
+            text="UPV Projector Display • Read-Only Arena View",
+            style="Subtitle.TLabel",
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(0, 16))
+
+        ttk.Label(frame, text="Server IP:", style="Bold.TLabel").grid(
+            row=3, column=0, sticky="w", pady=6
+        )
         ttk.Entry(frame, textvariable=self.host_var).grid(
-            row=1, column=1, sticky="ew", padx=(8, 0), pady=4
+            row=3, column=1, sticky="ew", padx=(12, 0), pady=6
         )
-        ttk.Label(frame, text="Port:").grid(row=2, column=0, sticky="w", pady=4)
+        ttk.Label(frame, text="Port:", style="Bold.TLabel").grid(
+            row=4, column=0, sticky="w", pady=6
+        )
         ttk.Entry(frame, textvariable=self.port_var).grid(
-            row=2, column=1, sticky="ew", padx=(8, 0), pady=4
+            row=4, column=1, sticky="ew", padx=(12, 0), pady=6
         )
         self.connect_button = ttk.Button(
-            frame, text="Connect Display", command=self.submit_connect
+            frame, text="CONNECT DISPLAY", command=self.submit_connect
         )
         self.connect_button.grid(
-            row=3, column=0, columnspan=2, sticky="ew", pady=(12, 6)
+            row=5, column=0, columnspan=2, sticky="ew", pady=(16, 8)
         )
-        ttk.Label(frame, textvariable=self.status_var, wraplength=320).grid(
-            row=4, column=0, columnspan=2, sticky="w", pady=4
+        ttk.Label(frame, textvariable=self.status_var, wraplength=420, style="Muted.TLabel").grid(
+            row=6, column=0, columnspan=2, sticky="w", pady=4
         )
         return frame
 
@@ -217,6 +313,15 @@ class HostDisplayApp:
         self.connect_button.configure(state="disabled")
         self.status_var.set("Connecting...")
         self._network.connect_display(host, port)
+
+    def submit_start(self) -> None:
+        """Ask the server to start the game."""
+        start_game = getattr(self._network, "start_game", None)
+        if start_game is None:
+            self.lobby_screen.notice_var.set("Start is not connected to the server yet.")
+            return
+        self.start_button.configure(state="disabled")
+        start_game()
 
     def show_screen(self, screen: ttk.Frame) -> None:
         """Display ``screen`` inside the root container."""
@@ -267,6 +372,7 @@ class HostDisplayApp:
         self._schedule_poll()
 
     def _on_display_ok(self, event: dict[str, Any]) -> None:
+        self.start_button.configure(state="normal")
         self.connect_button.configure(state="normal")
         self.status_var.set("")
         players = event.get("players", [])
