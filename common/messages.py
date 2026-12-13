@@ -1,7 +1,7 @@
 """Shared message types and inbound validation for protocol v1.
 
-Player ``join``, ``answer``, and ``pong`` and display ``display_join`` and
-``start_game`` travel client → server. Payload validation lives here instead of being duplicated in the server and tests.
+Player ``join``, ``answer``, and ``pong`` and display ``display_join``,
+``start_game``, and ``terminate_game`` travel client → server. Payload validation lives here instead of being duplicated in the server and tests.
 Server → client messages are plain dicts built at the call site; the type
 constants below keep both sides from drifting on spelling.
 """
@@ -18,6 +18,7 @@ DISPLAY_JOIN = "display_join"
 ANSWER = "answer"
 PONG = "pong"
 START_GAME = "start_game"
+TERMINATE_GAME = "terminate_game"
 
 JOIN_OK = "join_ok"
 DISPLAY_OK = "display_ok"
@@ -30,6 +31,7 @@ GAME_OVER = "game_over"
 PLAYER_LEFT = "player_left"
 PING = "ping"
 START_ERROR = "start_error"
+TERMINATE_ERROR = "terminate_error"
 
 # Character categories that can break single-line UI output or inject line
 # breaks into a message.

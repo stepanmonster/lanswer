@@ -125,6 +125,10 @@ class ClientNetwork:
         """Ask the server to start the game (host display only)."""
         self.send({"type": messages.START_GAME})
 
+    def terminate_game(self) -> None:
+        """Ask the server to terminate the active game (host display only)."""
+        self.send({"type": messages.TERMINATE_GAME})
+
     def poll_events(self) -> list[dict[str, Any]]:
         """Drain and return all pending inbound events without blocking."""
         drained: list[dict[str, Any]] = []
