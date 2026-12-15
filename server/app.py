@@ -37,6 +37,7 @@ HELP_TEXT = """\
 Commands:
   help    show this help
   start   start a game when enough players have joined
+  stop    terminate the currently running game
   status  show server address and connection count
   quit    stop the server"""
 
@@ -136,6 +137,7 @@ class ServerApp:
         )
         self._game = GameSession(bank)
         self._game_thread: threading.Thread | None = None
+        self._game_cancel = threading.Event()
         self._question_started_at: float | None = None
         self._question_deadline: float | None = None
         self._started_at = 0.0
@@ -203,6 +205,7 @@ class ServerApp:
     def shutdown(self) -> None:
         """Stop accepting, close every tracked socket, and join the thread."""
         self._stop.set()
+        self._game_cancel.set()
 
         listener = self._listener
         self._listener = None
@@ -324,6 +327,10 @@ class ServerApp:
             self._handle_join(connection, message)
         elif message_type == messages.DISPLAY_JOIN:
             self._handle_display_join(connection)
+        elif message_type == messages.START_GAME:
+            self._handle_start_game(connection)
+        elif message_type == messages.TERMINATE_GAME:
+            self._handle_terminate_game(connection)
         elif message_type == messages.ANSWER:
             self._handle_answer(connection, message)
         elif message_type == messages.PONG:
@@ -352,6 +359,35 @@ class ServerApp:
             self._displays.add(connection)
         players = [player.nickname for player in self._registry.snapshot()]
         connection.send({"type": messages.DISPLAY_OK, "players": players})
+
+    def _handle_start_game(self, connection: ClientConnection) -> None:
+        """Start the game for a host display running on the server machine."""
+        if not self._is_display(connection) or not connection.address[0].startswith(
+            "127."
+        ):
+            reason = "Start is only allowed from the host display on the server PC (127.0.0.1)."
+        elif self.start_game():
+            return
+        elif self._registry.count < self.config.min_players:
+            reason = f"Need at least {self.config.min_players} player(s) to start."
+        else:
+            reason = "Could not start. Check the server console."
+        connection.send({"type": messages.START_ERROR, "reason": reason})
+
+    def _handle_terminate_game(self, connection: ClientConnection) -> None:
+        """Terminate an active game for a host display on the server machine."""
+        if not self._is_display(connection) or not connection.address[0].startswith(
+            "127."
+        ):
+            reason = (
+                "Terminate is only allowed from the host display on the "
+                "server PC (127.0.0.1)."
+            )
+        elif self.terminate_game():
+            return
+        else:
+            reason = "No game is currently running."
+        connection.send({"type": messages.TERMINATE_ERROR, "reason": reason})
 
     def _handle_join(
         self,
@@ -471,6 +507,7 @@ class ServerApp:
             print(f"Cannot start game: {exc}")
             return False
 
+        self._game_cancel.clear()
         self._game_thread = threading.Thread(
             target=self._game_loop,
             args=(players,),
@@ -480,28 +517,42 @@ class ServerApp:
         self._game_thread.start()
         return True
 
+    def terminate_game(self) -> bool:
+        """End the currently running game early and return everyone to lobby."""
+        self._game_cancel.set()
+        if not self._game.terminate():
+            self._game_cancel.clear()
+            print("No game is currently running.")
+            return False
+
+        game = self._game_thread
+        if game is not None and game is not threading.current_thread():
+            game.join(timeout=SHUTDOWN_JOIN_SECONDS)
+        return True
+
     def _game_loop(self, players: list[str]) -> None:
         """Play one full game, then return the session to the lobby."""
         try:
             print(f"Game started with {len(players)} player(s).")
 
-            while not self._stop.is_set():
+            while not self._stop.is_set() and not self._game_cancel.is_set():
                 question = self._game.current_question
                 if question is None:
                     break
                 self._run_question(question)
                 if (
                     self._stop.is_set()
+                    or self._game_cancel.is_set()
                     or self._game.phase is not GamePhase.REVEAL
                 ):
                     break
                 if not self._game.next_question():
                     break
-                if self._stop.wait(self.config.intermission_seconds):
+                if self._game_cancel.wait(self.config.intermission_seconds):
                     break
 
             if not self._stop.is_set() and self._game.phase is GamePhase.ENDED:
-                self._finish_game()
+                self._finish_game(terminated=self._game_cancel.is_set())
             elif not self._stop.is_set() and self._game.phase is GamePhase.LOBBY:
                 print("All players disconnected. Back to lobby.")
         except GameStateError as exc:
@@ -542,7 +593,11 @@ class ServerApp:
         )
         self._question_started_at = None
         self._question_deadline = None
-        if self._stop.is_set() or self._game.phase is not GamePhase.QUESTION:
+        if (
+            self._stop.is_set()
+            or self._game_cancel.is_set()
+            or self._game.phase is not GamePhase.QUESTION
+        ):
             return
 
         print("All players answered." if complete else "Time is up.")
@@ -584,27 +639,33 @@ class ServerApp:
             }
         )
 
-    def _finish_game(self) -> None:
+    def _finish_game(self, *, terminated: bool = False) -> None:
         """Send final standings, clear the game, and return to the lobby."""
-        self._broadcast(
-            {
-                "type": messages.GAME_OVER,
-                "standings": [
-                    {
-                        "nickname": nickname,
-                        "score": score,
-                        "rank": rank,
-                    }
-                    for rank, (nickname, score) in enumerate(
-                        self._game.standings(),
-                        start=1,
-                    )
-                ],
-            }
-        )
+        payload: dict[str, Any] = {
+            "type": messages.GAME_OVER,
+            "standings": [
+                {
+                    "nickname": nickname,
+                    "score": score,
+                    "rank": rank,
+                }
+                for rank, (nickname, score) in enumerate(
+                    self._game.standings(),
+                    start=1,
+                )
+            ],
+        }
+        if terminated:
+            payload["terminated"] = True
+            payload["reason"] = "Game terminated by host."
+        self._broadcast(payload)
         self._game.return_to_lobby()
         self._broadcast_lobby_update()
-        print("Game over. Back to lobby.")
+        print(
+            "Game terminated by host. Back to lobby."
+            if terminated
+            else "Game over. Back to lobby."
+        )
 
     def _broadcast_lobby_update(self) -> None:
         """Send the current lobby roster to every joined player."""
@@ -668,6 +729,8 @@ class ServerApp:
                 print(HELP_TEXT)
             elif command == "start":
                 self.start_game()
+            elif command in {"stop", "terminate"}:
+                self.terminate_game()
             elif command == "status":
                 print(self.status_text())
             else:

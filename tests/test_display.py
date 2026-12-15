@@ -163,15 +163,71 @@ class DisplayServerIsolationTests(unittest.TestCase):
         err = display.read_until("join_error")
         self.assertIn("display", err["reason"].lower())
 
+    def test_display_can_terminate_active_game_and_players_cannot(self) -> None:
+        display = _TestClient("127.0.0.1", self.port)
+        self.addCleanup(display.close)
+        display.send({"type": "display_join"})
+        display.read_until("display_ok")
+
+        # Terminating while idle in lobby returns terminate_error.
+        display.send({"type": "terminate_game"})
+        idle_err = display.read_until("terminate_error")
+        self.assertIn("no game", idle_err["reason"].lower())
+
+        player = _TestClient("127.0.0.1", self.port)
+        self.addCleanup(player.close)
+        player.send({"type": "join", "nickname": "alice"})
+        player.read_until("join_ok")
+        display.read_until("lobby_update")
+
+        # Start a game with a longer question window so we terminate mid-question.
+        self.server._game = type(self.server._game)(
+            [
+                Question(
+                    text="Long question",
+                    choices=("A", "B"),
+                    correct=0,
+                    time_limit=30,
+                )
+            ]
+        )
+        display.send({"type": "start_game"})
+        player.read_until("question")
+        display.read_until("question")
+
+        # Regular player cannot terminate the game.
+        player.send({"type": "terminate_game"})
+        player_err = player.read_until("terminate_error")
+        self.assertIn("host display", player_err["reason"].lower())
+
+        # Localhost host display terminates immediately and returns server to lobby.
+        display.send({"type": "terminate_game"})
+        go_player = player.read_until("game_over")
+        go_display = display.read_until("game_over")
+        self.assertTrue(go_player.get("terminated"))
+        self.assertTrue(go_display.get("terminated"))
+        self.assertIn("terminated", str(go_player.get("reason", "")).lower())
+        player.read_until("lobby_update")
+        display.read_until("lobby_update")
+        self.assertIn("phase: LOBBY", self.server.status_text())
+
 
 class FakeDisplayNetwork:
     def __init__(self) -> None:
         self.events: queue.Queue[dict[str, Any]] = queue.Queue()
         self.display_connect_calls: list[tuple[str, int]] = []
+        self.start_game_calls = 0
+        self.terminate_game_calls = 0
         self.closed = False
 
     def connect_display(self, host: str, port: int) -> None:
         self.display_connect_calls.append((host, port))
+
+    def start_game(self) -> None:
+        self.start_game_calls += 1
+
+    def terminate_game(self) -> None:
+        self.terminate_game_calls += 1
 
     def poll_events(self) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
@@ -262,3 +318,105 @@ class HostDisplayUITests(unittest.TestCase):
         self.app.process_events()
         self.assertIs(self.app.current_screen, self.app.connect_screen)
         self.assertIn("Server stopped", self.app.status_var.get())
+
+    def test_host_display_start_game_error_and_reenable_after_game_over(self) -> None:
+        self.app.connect_button.invoke()
+        self.network.events.put({"type": "display_ok", "players": ["alice"]})
+        self.app.process_events()
+
+        self.app.start_button.invoke()
+        # Double-click while pending must not send a second start_game request.
+        self.app.submit_start()
+        self.assertEqual(self.network.start_game_calls, 1)
+        self.assertEqual(str(self.app.start_button["state"]), "disabled")
+
+        self.network.events.put(
+            {"type": "start_error", "reason": "Need at least 2 player(s) to start."}
+        )
+        self.app.process_events()
+        self.assertEqual(str(self.app.start_button["state"]), "normal")
+        self.assertIn("2 player", self.app.lobby_screen.notice_var.get())
+
+        # Starting a round and finishing must leave Start Game ready for the next round.
+        self.app.start_button.invoke()
+        self.assertEqual(self.network.start_game_calls, 2)
+        self.network.events.put(
+            {
+                "type": "game_over",
+                "standings": [{"nickname": "alice", "score": 1000, "rank": 1}],
+            }
+        )
+        self.app.process_events()
+        self.app.game_over_screen.back_button.invoke()
+        self.assertIs(self.app.current_screen, self.app.lobby_screen)
+        self.assertEqual(str(self.app.start_button["state"]), "normal")
+
+    def test_host_display_connect_validation_and_double_submit_guard(self) -> None:
+        self.app.host_var.set("   ")
+        self.app.submit_connect()
+        self.assertEqual(self.network.display_connect_calls, [])
+        self.assertIn("host", self.app.status_var.get().lower())
+
+        self.app.host_var.set("127.0.0.1")
+        self.app.port_var.set("70000")
+        self.app.submit_connect()
+        self.assertEqual(self.network.display_connect_calls, [])
+        self.assertIn("port", self.app.status_var.get().lower())
+
+        self.app.port_var.set("5555")
+        self.app.submit_connect()
+        self.app.submit_connect()
+        self.assertEqual(self.network.display_connect_calls, [("127.0.0.1", 5555)])
+
+    def test_host_display_terminate_inline_confirm_error_and_game_over(self) -> None:
+        self.app.connect_button.invoke()
+        self.network.events.put({"type": "display_ok", "players": ["alice"]})
+        self.network.events.put(
+            {
+                "type": "question",
+                "index": 0,
+                "total": 2,
+                "text": "Active Q",
+                "choices": ["A", "B"],
+                "time_limit": 15,
+            }
+        )
+        self.app.process_events()
+
+        # First click opens inline confirmation without sending terminate_game.
+        self.app.terminate_button.invoke()
+        self.assertTrue(self.app._terminate_confirming)
+        self.assertEqual(self.network.terminate_game_calls, 0)
+
+        # Cancel dismisses confirmation cleanly.
+        self.app.cancel_terminate_button.invoke()
+        self.assertFalse(self.app._terminate_confirming)
+        self.assertEqual(self.app.host_action_var.get(), "")
+
+        # Confirm sends terminate_game once and guards double-click.
+        self.app.terminate_button.invoke()
+        self.app.confirm_terminate_button.invoke()
+        self.app.submit_terminate()
+        self.assertEqual(self.network.terminate_game_calls, 1)
+
+        # Server error resets bar and displays reason.
+        self.network.events.put(
+            {"type": "terminate_error", "reason": "No game is currently running."}
+        )
+        self.app.process_events()
+        self.assertIn("no game", self.app.host_action_var.get().lower())
+        self.assertEqual(str(self.app.terminate_button["state"]), "normal")
+
+        # Terminated game_over renders terminated banner and re-enables Start Game.
+        self.network.events.put(
+            {
+                "type": "game_over",
+                "terminated": True,
+                "reason": "Game terminated by host.",
+                "standings": [{"nickname": "alice", "score": 300, "rank": 1}],
+            }
+        )
+        self.app.process_events()
+        self.assertIs(self.app.current_screen, self.app.game_over_screen)
+        self.assertEqual(self.app.game_over_screen.title_var.get(), "Game Terminated")
+        self.assertEqual(str(self.app.start_button["state"]), "normal")

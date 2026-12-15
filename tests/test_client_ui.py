@@ -146,6 +146,22 @@ class ConnectScreenTests(_TkAppTestCase):
         self.app.process_events()
 
         self.assertIs(self.app.current_screen, self.app.lobby_screen)
+        self.assertEqual(screen.status_var.get(), "")
+        self.assertEqual(str(screen.host_entry["state"]), "normal")
+
+    def test_pending_state_disables_entries_and_restores_on_error(self) -> None:
+        screen = self.app.connect_screen
+        screen.nickname_var.set("alice")
+        screen.submit()
+        self.assertEqual(str(screen.host_entry["state"]), "disabled")
+        self.assertEqual(str(screen.port_entry["state"]), "disabled")
+        self.assertEqual(str(screen.nickname_entry["state"]), "disabled")
+
+        screen.show_error("Server full")
+        self.assertEqual(str(screen.host_entry["state"]), "normal")
+        self.assertEqual(str(screen.port_entry["state"]), "normal")
+        self.assertEqual(str(screen.nickname_entry["state"]), "normal")
+        self.assertEqual(screen.status_var.get(), "Server full")
 
     def test_on_close_closes_network_and_destroys_root(self) -> None:
         self.app.on_close()
@@ -360,6 +376,51 @@ class QuestionScreenTests(_TkAppTestCase):
 
         self.app.on_close()
         self.assertIsNone(self.app.question_screen._countdown_after_id)
+        self.assertIsNone(self.app.question_screen.countdown_bar._anim_id)
+        self.assertIsNone(self.app.lobby_screen.beacon._after_id)
+
+    def test_countdown_expiry_locks_choices_against_late_clicks(self) -> None:
+        self.network.events.put(
+            {
+                "type": "question",
+                "index": 0,
+                "total": 1,
+                "text": "Too late?",
+                "choices": ["Yes", "No"],
+                "time_limit": 5,
+            }
+        )
+        self.app.process_events()
+
+        screen = self.app.question_screen
+        self.clock.now = 106.0
+        screen._countdown_tick()
+
+        self.assertTrue(
+            all(str(btn["state"]) == "disabled" for btn in screen.choice_buttons)
+        )
+        self.assertIn("Time's up", screen.status_var.get())
+        screen.select_choice(0)
+        self.assertEqual(self.network.answer_calls, [])
+
+    def test_numeric_shortcut_ignored_for_entry_widgets(self) -> None:
+        self.network.events.put(
+            {
+                "type": "question",
+                "index": 0,
+                "total": 1,
+                "text": "Shortcut guard",
+                "choices": ["One", "Two"],
+                "time_limit": 10,
+            }
+        )
+        self.app.process_events()
+
+        class _Event:
+            widget = self.app.connect_screen.nickname_entry
+
+        self.app.question_screen._on_key_choice(_Event(), 0)  # type: ignore[arg-type]
+        self.assertEqual(self.network.answer_calls, [])
 
 
 class ResultAndGameOverScreenTests(_TkAppTestCase):
@@ -465,6 +526,64 @@ class ResultAndGameOverScreenTests(_TkAppTestCase):
             ["alice", "bob"],
         )
         self.assertEqual(self.network.answer_calls, [])
+
+    def test_rank_callout_co_champions_and_empty_standings(self) -> None:
+        self.network.events.put(
+            {
+                "type": "leaderboard",
+                "question_index": 0,
+                "correct_choice": 1,
+                "standings": [
+                    {"nickname": "bob", "score": 900},
+                    {"nickname": "alice", "score": 650},
+                ],
+            }
+        )
+        self.app.process_events()
+        self.assertIn("#2", self.app.result_screen.rank_callout_var.get())
+        self.assertIn("250", self.app.result_screen.rank_callout_var.get())
+
+        self.network.events.put(
+            {
+                "type": "game_over",
+                "standings": [
+                    {"nickname": "alice", "score": 900, "rank": 1},
+                    {"nickname": "bob", "score": 900, "rank": 1},
+                ],
+            }
+        )
+        self.app.process_events()
+        self.assertIn("Co-Champions", self.app.game_over_screen.champion_var.get())
+
+        self.network.events.put({"type": "game_over", "standings": []})
+        self.app.process_events()
+        self.assertEqual(self.app.game_over_screen.champion_var.get(), "")
+        self.assertEqual(
+            list(self.app.game_over_screen.standings_listbox.get(0, tk.END)), []
+        )
+
+        # Terminated game switches title/banner and resets on normal game_over.
+        self.network.events.put(
+            {
+                "type": "game_over",
+                "terminated": True,
+                "reason": "Game terminated by host.",
+                "standings": [{"nickname": "alice", "score": 500, "rank": 1}],
+            }
+        )
+        self.app.process_events()
+        self.assertEqual(self.app.game_over_screen.title_var.get(), "Game Terminated")
+        self.assertIn("terminated", self.app.game_over_screen.champion_var.get().lower())
+
+        self.network.events.put(
+            {
+                "type": "game_over",
+                "standings": [{"nickname": "alice", "score": 900, "rank": 1}],
+            }
+        )
+        self.app.process_events()
+        self.assertEqual(self.app.game_over_screen.title_var.get(), "Final Standings")
+        self.assertIn("Champion: alice", self.app.game_over_screen.champion_var.get())
 
 
 class ThreadBridgeAndErrorStateTests(_TkAppTestCase):

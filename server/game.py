@@ -211,6 +211,19 @@ class GameSession:
             self._condition.notify_all()
             return True
 
+    def terminate(self) -> bool:
+        """End an active game early and wake any round wait.
+
+        Returns ``False`` when no game is currently in progress.
+        """
+        with self._condition:
+            if self._phase is GamePhase.LOBBY:
+                return False
+            self._phase = GamePhase.ENDED
+            self._answers.clear()
+            self._condition.notify_all()
+            return True
+
     def return_to_lobby(self) -> None:
         """Reset scores and answers and return to the lobby."""
         with self._condition:

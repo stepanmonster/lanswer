@@ -1,4 +1,4 @@
-"""Plain Tkinter application shell and event pump for the LANswer client.
+"""Tkinter application shell and event pump for the LANswer client.
 
 ``QuizClientApp`` manages screen transitions and polls ``ClientNetwork`` on
 the Tkinter main thread via ``after(50, ...)``. Only the UI thread ever reads or
@@ -21,6 +21,7 @@ from client.ui.screens import (
     QuestionScreen,
     ResultScreen,
 )
+from client.ui.theme import apply_theme
 from common.config import DEFAULT_CLIENT_HOST, DEFAULT_PORT
 
 POLL_INTERVAL_MS = 50
@@ -43,9 +44,11 @@ class QuizClientApp:
         self._network = network if network is not None else ClientNetwork()
         self._poll_interval_ms = poll_interval_ms
         self._poll_after_id: str | None = None
+        self._nickname: str = ""
         self.closed = False
 
-        self._root.title("LANswer")
+        self._root.title("LANswer — UPV Edition")
+        apply_theme(self._root, geometry="780x680", minsize=(640, 580))
         self._root.columnconfigure(0, weight=1)
         self._root.rowconfigure(0, weight=1)
         self._root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -94,6 +97,9 @@ class QuizClientApp:
         self.current_screen.grid_remove()
         screen.grid(row=0, column=0, sticky="nsew")
         self.current_screen = screen
+        on_show = getattr(screen, "on_show", None)
+        if callable(on_show):
+            on_show()
 
     def process_events(self) -> None:
         """Drain pending network events and dispatch each on the UI thread."""
@@ -107,7 +113,7 @@ class QuizClientApp:
                     handler(event)
 
     def on_close(self) -> None:
-        """Stop polling, close the network connection, and destroy the window."""
+        """Stop timers and polling, close the network connection, and destroy the window."""
         if self.closed:
             return
         self.closed = True
@@ -118,6 +124,7 @@ class QuizClientApp:
                 pass
             self._poll_after_id = None
         self.question_screen.cancel_countdown()
+        self.lobby_screen.stop_animations()
         self._network.close()
         try:
             self._root.destroy()
@@ -138,6 +145,7 @@ class QuizClientApp:
         self._schedule_poll()
 
     def _handle_connect(self, host: str, port: int, nickname: str) -> None:
+        self._nickname = nickname
         self._network.connect(host, port, nickname)
 
     def _handle_answer(self, question_index: int, choice: int) -> None:
@@ -147,7 +155,8 @@ class QuizClientApp:
         self.show_screen(self.lobby_screen)
 
     def _on_join_ok(self, event: dict[str, Any]) -> None:
-        nickname = str(event.get("nickname", ""))
+        nickname = str(event.get("nickname", self._nickname))
+        self._nickname = nickname
         self.question_screen.cancel_countdown()
         self.connect_screen.set_pending(False)
         self.lobby_screen.set_joined(nickname)
@@ -206,6 +215,7 @@ class QuizClientApp:
             correct_choice=int(event.get("correct_choice", -1)),
             choices=self.question_screen.choices,
             standings=standings,
+            player_nickname=self._nickname,
         )
         self.show_screen(self.result_screen)
 
@@ -217,7 +227,12 @@ class QuizClientApp:
             if isinstance(raw_standings, list)
             else []
         )
-        self.game_over_screen.set_standings(standings)
+        self.game_over_screen.set_standings(
+            standings,
+            player_nickname=self._nickname,
+            terminated=bool(event.get("terminated", False)),
+            reason=str(event.get("reason", "")),
+        )
         self.show_screen(self.game_over_screen)
 
     def _on_disconnected(self, event: dict[str, Any]) -> None:
