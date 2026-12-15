@@ -21,7 +21,7 @@ A Python standard-library-only LAN multiplayer quiz game (Kahoot-style) built ov
      python client.py
      ```
      Defaults to `127.0.0.1:5555`; enter a unique nickname (1–20 characters) and click **Join Game** (or press `Enter`).
-   - **Console test client (no GUI):**
+   - **Console client (no GUI):**
      ```powershell
      python -m tools.console_client --host 127.0.0.1 --port 5555 --nickname alice
      ```
@@ -92,15 +92,7 @@ A Python standard-library-only LAN multiplayer quiz game (Kahoot-style) built ov
 - `client/network.py` — Background TCP receiver/sender threads and thread-safe event queue (no Tkinter imports)
 - `client/ui/` — UPV theme tokens and canvas widgets (`theme.py`), client screens (`screens.py`), client shell (`app.py`), and projector host display (`host_display.py`)
 - `data/questions.json` — Default quiz question bank
-- `tests/` — Unit, architecture boundary, UI, and live TCP integration test suite
-
-## Running Tests
-
-Run the full unit, architecture, UI, and socket integration test suite (150 tests):
-
-```powershell
-python -m unittest discover -s tests
-```
+- `tools/console_client.py` — Terminal-based CLI client (no Tkinter required)
 
 ## Troubleshooting
 
